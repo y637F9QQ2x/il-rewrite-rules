@@ -1,0 +1,31 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "IL Rewrite Rules",
+  "type": [
+    "core",
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "User-defined MLIL simplification rules",
+  "longdescription": "Write simplification rules such as `(?x ^ ?y) + 2*(?x & ?y) => ?x + ?y` in a small text language. The plugin checks every rule for equivalence (at each width and operand width it can be used at, exhaustively where the inputs are small, and with z3 proofs when the optional z3-solver package is installed), finds the MLIL or HLIL expressions it matches, and reports them with links and optional comments.\n\nCommands (Plugins > IL Rewrite Rules):\n\n* Find Simplifications in Current Function / in All Functions: report only; the IL is not changed.\n* Rewrite IL of Current Function: turns on the opt-in MLIL rewrite activity (analysis.plugins.ilRewriteRules) for that function, so its MLIL and HLIL show the simplified code; Show IL Rewrites Applied to Current Function lists the changes and Restore Original IL undoes them.\n* Verify Active Rules, Show Active Rules, Test a Rule..., Export Rules..., Export Last Findings..., Reanalyze with Current Rules, Remove IL Rewrite Comments.\n\nRule language: wildcards ?x, ?x:var, ?c:const{ne 0, mask 8}, ?x::32; C operators with explicit signedness (u<, s>>, u/); sx/zx/low, rol/ror, loads and stores; `where` conditions over constants and the width W; `@ 32` width restrictions. Rules match commuted, regrouped and common alternative spellings, look through single-use temporaries and through low/zx width changes. Bundled packs cover opaque predicates, mixed boolean-arithmetic identities and algebraic identities.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

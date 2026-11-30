@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+from il_rewrite.core.equivalence import EquivalenceResult, verify_rule_widths
+from il_rewrite.core.report import (
+    AnalysisSummary,
+    Finding,
+    group_by_address,
+    md_code,
+    md_text,
+    render_findings,
+    render_rules,
+    render_verification,
+)
+from il_rewrite.core.ruleset import build_rule_set
+
+
+def finding(address=0x1004, before="a ^ a", after="0", rules=("xor_self",), function="sub_1000"):
+    return Finding(function, 0x1000, address, before, after, tuple(rules))
+
+
+def test_md_text():
+    assert md_text("a|b*c_d`e[f]<g>~h\\") == "a\\|b\\*c\\_d\\`e\\[f\\]\\<g\\>\\~h\\\\"
+    assert md_text("line\nbreak") == "line break"
+    assert md_text("x" * 400).endswith("...") and len(md_text("x" * 400)) == 300
+
+
+def test_md_code():
+    assert md_code("a | b") == "`a \\| b`"
+    assert md_code("a | b", table=False) == "`a | b`"
+    assert md_code("x`y") == "``x`y``"
+    assert md_code("`x") == "`` `x ``"
+    assert md_code("a``b") == "```a``b```"
+
+
+def test_findings_report():
+    findings = [finding(), finding(0x1008, "x | ~x", "-1", ("or_not_self",)), finding(0x100C, "p|q", "r`s", ())]
+    summary = AnalysisSummary(functions=1, expressions=12, findings=3, errors=2, budget_exhausted=1, truncated=True, cancelled=True)
+    markdown, text = render_findings("Report | title", findings, summary)
+    assert markdown.startswith("# Report \\| title\n")
+    assert "3 simplification(s) in 1 function(s); 12 expression(s) examined." in markdown
+    assert "| 0x1004 | sub\\_1000 | `a ^ a` | `0` | xor\\_self |" in markdown
+    assert "``r`s``" in markdown and "`p\\|q`" in markdown
+    for line in ("2 expression(s) could not be read", "1 match search(es) hit the step budget",
+                 "cancelled before completion", "finding limit reached"):
+        assert line in text
+    assert "0x1008  sub_1000: x | ~x  =>  -1  [or_not_self]" in text
+
+
+def test_findings_report_limits():
+    many = [finding(0x1000 + i) for i in range(5)]
+    markdown, text = render_findings("T", many, limit=2)
+    assert "... and 3 more." in markdown and "... and 3 more." in text
+    empty_md, empty_text = render_findings("T", [])
+    assert "No expression was simplified" in empty_md and "No expression was simplified" in empty_text
+
+
+def test_verification_report():
+    good = verify_rule_widths("?x ^ ?x => 0", samples=300)
+    bad = {8: EquivalenceResult(False, 8, 3, counterexample=(("?x", 1),), lhs=1, rhs=0, reason="the two sides differ")}
+    markdown, text = render_verification("Verify", [("r1", "r1: ?x ^ ?x => 0", good), ("r2", "r2: ?x => 0", bad)])
+    assert "2 rule(s) checked, 1 failed." in markdown
+    assert "| `r1: ?x ^ ?x => 0` | pass | equivalent at 8, 16, 32, 64 bits" in markdown
+    assert "exhaustive" in markdown and "300 samples" in markdown
+    assert "[FAIL] r2: NOT equivalent at 8 bits: the two sides differ; counterexample ?x = 1 gives 1 vs 0" in text
+    assert "| Rule |" not in render_verification("V", [])[0]
+
+
+def test_rules_report():
+    rule_set = build_rule_set(["opaque_predicates"], ["swap: ?x + ?y => ?y + ?x", "?x |"], verify=False)
+    markdown, text = render_rules("Rules", rule_set)
+    assert "8 active rule(s), 1 problem(s)." in markdown
+    assert "| `swap: ?x + ?y => ?y + ?x` | settings:1 | fire limit |" in markdown
+    assert "pack:opaque\\_predicates:1 | shrinking |" in markdown
+    assert "## Problems" in markdown and "settings:2: unexpected end of input" in text
+    assert "`?x |`" in markdown
+    plain = render_rules("Rules", build_rule_set([], []))[0]
+    assert "0 active rule(s)" in plain and "Problems" not in plain
+
+
+def test_group_by_address():
+    items = [finding(0x10), finding(0x20), finding(0x10, after="1")]
+    grouped = group_by_address(items)
+    assert list(grouped) == [(0x1000, 0x10), (0x1000, 0x20)]
+    assert [f.after for f in grouped[(0x1000, 0x10)]] == ["0", "1"]

@@ -1,0 +1,964 @@
+"""IL Rewrite Rules plugin registration: settings, commands, background tasks and the workflow activity.
+
+:func:`register` is idempotent; the package entry point calls it once when
+Binary Ninja loads the plugin.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import traceback
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import binaryninja
+from binaryninja import (
+    Activity,
+    BackgroundTaskThread,
+    MessageBoxButtonSet,
+    MessageBoxIcon,
+    PluginCommand,
+    Settings,
+    SettingsScope,
+    Workflow,
+)
+
+from . import bn_adapter as adapter
+from . import smt
+from .core.config import DEFAULT_SAMPLES, ITERATIONS_RANGE, LEVELS, SAMPLES_RANGE, EngineConfig, normalize_config
+from .core.equivalence import DEFAULT_WIDTHS, verify_rule_widths
+from .core.errors import ConfigError, IlRewriteError, ParseError
+from .core.fileio import file_signature, read_text_file, write_text_file
+from .core.guard import RuleGuard
+from .core.report import (
+    AnalysisSummary,
+    Finding,
+    ReportContext,
+    findings_csv,
+    findings_json,
+    md_text,
+    render_findings,
+    render_rules,
+    render_test,
+    render_verification,
+)
+from .core.rewriter import RewriteEngine, RewriteRule, parse_rule
+from .core.rule_packs import DEFAULT_PACKS, PACK_DESCRIPTIONS, PACK_NAMES
+from .core.ruleset import RuleSet, build_rule_set, format_rules, make_guard
+
+__all__ = [
+    "register",
+    "read_config",
+    "CompiledRules",
+    "RuleCache",
+    "CACHE",
+    "RewriteLog",
+    "REWRITES",
+    "LAST_FINDINGS",
+    "SimplifyTask",
+    "VerifyTask",
+    "TestRuleTask",
+    "cmd_find_function",
+    "cmd_find_function_hlil",
+    "cmd_find_all",
+    "cmd_rewrite_function",
+    "cmd_restore_function",
+    "cmd_show_rewrites",
+    "cmd_reanalyze",
+    "cmd_verify_rules",
+    "cmd_show_rules",
+    "cmd_test_rule",
+    "cmd_test_rule_function",
+    "cmd_export_rules",
+    "cmd_export_findings",
+    "cmd_clear_annotations",
+    "activity_action",
+    "COMMANDS",
+    "SETTINGS",
+    "ACTIVITY_NAME",
+]
+
+_REGISTERED = False
+
+GROUP = "ilRewrite"
+TITLE = "IL Rewrite Rules"
+MENU = "IL Rewrite Rules\\"
+ACTIVITY_NAME = "analysis.plugins.ilRewriteRules"
+ACTIVITY_TITLE = "IL Rewrite Rules: simplify MLIL"
+WORKFLOW_NAMES = ("core.function.metaAnalysis", "core.function.objectiveC")
+WORKFLOW_ANCHOR = "core.function.generateMediumLevelIL"
+MAX_TOTAL_FINDINGS = 50_000
+TEST_RULE_PROMPT = "Rule to test, for example (?x | ?y) - (?x & ?y) => ?x ^ ?y"
+_USER_SCOPE_ONLY = ["SettingsProjectScope", "SettingsResourceScope"]
+_LEVEL_NAMES = {"mlil": "MLIL", "hlil": "HLIL"}
+
+
+def _setting(title: str, kind: str, default: Any, description: str, **extra: Any) -> dict:
+    properties = {"title": title, "type": kind, "default": default, "description": description}
+    properties.update(extra)
+    return properties
+
+
+SETTINGS: Tuple[Tuple[str, dict], ...] = (
+    ("ilRewrite.packs", _setting(
+        "Rule packs", "array", list(DEFAULT_PACKS),
+        "Bundled rule packs to apply. The test suite checks every bundled rule at 8, 16, 32 and 64 bits; at any "
+        "other width a rule is checked the first time it would fire there.",
+        enum=list(PACK_NAMES), enumDescriptions=[PACK_DESCRIPTIONS[name] for name in PACK_NAMES], sorted=False,
+    )),
+    ("ilRewrite.userRules", _setting(
+        "User rules", "array", [],
+        "Extra rules, one per entry, written as 'name: pattern => replacement' (the name is optional), "
+        "for example 'mine: (?x | ?y) - (?x & ?y) => ?x ^ ?y'. Wildcards: ?x (any expression), ?x:var, "
+        "?c:const{ne 0, mask 8, eq 5, complement ?d}, ?x::32 (a width). Add 'where ?a + ?b == W' for conditions "
+        "on constants and '@ 32' to restrict a rule to some widths. Reanalyze functions after changing rules.",
+        sorted=False,
+    )),
+    ("ilRewrite.rulesFile", _setting(
+        "Rules file", "string", "",
+        "Path of a UTF-8 text file with one rule per line ('#' starts a comment). Leave empty for none. The file "
+        "is read again when it changes.",
+        ignore=_USER_SCOPE_ONLY, uiSelectionAction="file",
+    )),
+    ("ilRewrite.verifyUserRules", _setting(
+        "Verify user rules", "boolean", True,
+        "Before using a user or file rule, compare both sides on random inputs (exhaustively where the inputs "
+        "are small) at 8, 16, 32 and 64 bits, or at the widths listed after '@', with every width of extension "
+        "operands and shift amounts; reject the rule if they ever differ. Uses at other widths are checked the "
+        "first time they occur. Turn off only for rules you have proven yourself.",
+    )),
+    ("ilRewrite.smtProof", _setting(
+        "Prove rules with z3", "boolean", True,
+        "If the z3 Python package (z3-solver) can be imported by Binary Ninja's Python, also ask z3 to prove "
+        "every rule check that sampling passed (at most 1 s per check and 8 s per rule in a session). Proved checks are "
+        "reported as proved; a counterexample z3 finds rejects the rule once evaluating both sides confirms it. "
+        "Without z3 this setting has no effect.",
+    )),
+    ("ilRewrite.verifySamples", _setting(
+        "Verification samples", "number", DEFAULT_SAMPLES,
+        "Random samples per width and operand-width combination used to verify a rule.",
+        minValue=SAMPLES_RANGE[0], maxValue=SAMPLES_RANGE[1],
+    )),
+    ("ilRewrite.maxIterations", _setting(
+        "Maximum rounds", "number", 100,
+        "Rewriting rounds per expression before the engine stops.",
+        minValue=ITERATIONS_RANGE[0], maxValue=ITERATIONS_RANGE[1],
+    )),
+    ("ilRewrite.foldConstants", _setting(
+        "Fold constants", "boolean", True,
+        "Evaluate operations whose operands are all constants (for example 0 + 5 after a rule fired).",
+    )),
+    ("ilRewrite.volatileLoads", _setting(
+        "Treat loads as volatile", "boolean", False,
+        "Never treat two memory reads as equal (for memory-mapped I/O); rules that repeat a wildcard then "
+        "do not match across loads.",
+    )),
+    ("ilRewrite.forwardTemporaries", _setting(
+        "Look through temporaries", "boolean", True,
+        "Also match MLIL expressions together with the single-use temporaries they read (through MLIL SSA), so "
+        "code spread over several statements, such as t = a & b; return (a ^ b) + t * 2, is found. A result is "
+        "reported, or emitted by the rewrite activity, only when it is smaller than simplifying each statement "
+        "on its own.",
+    )),
+    ("ilRewrite.analysisLevel", _setting(
+        "Find commands analyse", "string", "mlil",
+        "IL that 'Find Simplifications' examines. HLIL already has single-use temporaries folded in, which is "
+        "what the decompiler shows; the MLIL rewrite activity always works on MLIL.",
+        enum=list(LEVELS), enumDescriptions=["Medium Level IL", "High Level IL (the decompiler output)"],
+    )),
+    ("ilRewrite.annotate", _setting(
+        "Annotate findings", "boolean", True,
+        "Write a comment at every simplified expression when a Find Simplifications command runs. "
+        "Earlier annotations are replaced; your own comment text is kept. One Undo removes them.",
+    )),
+)
+
+
+# ---------------------------------------------------------------------------
+# configuration and compiled rules
+# ---------------------------------------------------------------------------
+
+
+def read_config(view: Any = None) -> Tuple[EngineConfig, Tuple[str, ...]]:
+    """Current settings (resource-scoped to ``view`` when given), validated."""
+    settings = Settings()
+    raw: Dict[str, Any] = {}
+    for key, properties in SETTINGS:
+        short = key.split(".", 1)[1]
+        kind = properties["type"]
+        try:
+            if kind == "array":
+                raw[short] = settings.get_string_list(key, view)
+            elif kind == "boolean":
+                raw[short] = settings.get_bool(key, view)
+            elif kind == "number":
+                raw[short] = settings.get_integer(key, view)
+            else:
+                raw[short] = settings.get_string(key, view)
+        except Exception:  # noqa: BLE001 - an unreadable setting falls back to its default
+            continue
+    return normalize_config(raw)
+
+
+@dataclass(frozen=True)
+class CompiledRules:
+    rule_set: RuleSet
+    engine: RewriteEngine
+    warnings: Tuple[str, ...] = ()
+    guard: Optional[RuleGuard] = None
+
+    def blocked(self) -> Tuple[str, ...]:
+        """Descriptions of rule uses the guard refused."""
+        if self.guard is None:
+            return ()
+        lines = []
+        for use in self.guard.blocked():
+            widths = f" (operand widths {', '.join(str(w) for w in use.operand_widths)})" if use.operand_widths else ""
+            lines.append(f"{use.rule} at {use.width} bits{widths}: {use.reason}")
+        return tuple(lines)
+
+
+def compile_rules(config: EngineConfig) -> CompiledRules:
+    """Build (and verify) the active rule set described by ``config``."""
+    warnings: List[str] = []
+    file_text: Optional[str] = None
+    if config.rules_file:
+        try:
+            file_text = read_text_file(config.rules_file)
+        except (ConfigError, ParseError) as exc:
+            warnings.append(f"rules file: {exc}")
+    prover = smt.make_prover(config.smt)
+    rule_set = build_rule_set(config.packs, config.user_rules, file_text, verify=config.verify, samples=config.samples,
+                              prover=prover)
+    guard = make_guard(rule_set, config.samples, prover=prover)
+    engine = RewriteEngine(rule_set.rules, fold_constants=config.fold_constants, guard=guard)
+    return CompiledRules(rule_set, engine, tuple(warnings), guard)
+
+
+class RuleCache:
+    """Compiled rule sets keyed by configuration (thread-safe; the workflow runs concurrently)."""
+
+    LIMIT = 8
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: Dict[tuple, CompiledRules] = {}
+
+    def get(self, config: EngineConfig) -> CompiledRules:
+        signature = file_signature(config.rules_file) if config.rules_file else None
+        key = (config.rules_key(), signature, config.fold_constants)
+        with self._lock:
+            found = self._entries.get(key)
+            if found is None:
+                found = compile_rules(config)
+                if len(self._entries) >= self.LIMIT:
+                    self._entries.pop(next(iter(self._entries)))
+                self._entries[key] = found
+                for warning in found.warnings:
+                    binaryninja.log_warn(f"{TITLE}: {warning}")
+                for issue in found.rule_set.issues:
+                    binaryninja.log_warn(f"{TITLE}: {issue.describe()}")
+            return found
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+CACHE = RuleCache()
+
+
+def _view_key(bv: Any) -> Any:
+    """A key that identifies one open binary across the wrapper objects the API hands out."""
+    try:
+        session = bv.file.session_id
+        if isinstance(session, int) and not isinstance(session, bool):
+            return ("session", session)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return ("file", str(bv.file.filename))
+    except Exception:  # noqa: BLE001
+        return ("object", id(bv))
+
+
+class RewriteLog:
+    """What the workflow activity rewrote, per function (in memory, for this session; thread-safe)."""
+
+    MAX_FUNCTIONS = 20_000
+    MAX_ENTRIES = 2_000
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: Dict[Tuple[Any, int], Tuple[Tuple[int, str, str, Tuple[str, ...]], ...]] = {}
+
+    def record(self, bv: Any, start: int, entries: Sequence[Tuple[int, str, str, Tuple[str, ...]]]) -> bool:
+        """Remember ``entries`` for a function; ``True`` when they differ from what was recorded before."""
+        key = (_view_key(bv), start)
+        items = tuple(entries[: self.MAX_ENTRIES])
+        with self._lock:
+            previous = self._entries.get(key)
+            if not items:
+                self._entries.pop(key, None)
+                return previous is not None
+            if previous is None and len(self._entries) >= self.MAX_FUNCTIONS:
+                self._entries.pop(next(iter(self._entries)))
+            self._entries[key] = items
+            return previous != items
+
+    def entries(self, bv: Any, start: int) -> Tuple[Tuple[int, str, str, Tuple[str, ...]], ...]:
+        with self._lock:
+            return self._entries.get((_view_key(bv), start), ())
+
+    def count(self, bv: Any, starts: Sequence[int]) -> int:
+        view = _view_key(bv)
+        with self._lock:
+            return sum(len(self._entries.get((view, start), ())) for start in starts)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+REWRITES = RewriteLog()
+
+
+class _LastFindings:
+    """The findings of the last Find report per binary, for Export Last Findings."""
+
+    LIMIT = 16
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: Dict[Any, Tuple[str, Tuple[Finding, ...]]] = {}
+
+    def store(self, bv: Any, title: str, findings: Sequence[Finding]) -> None:
+        key = _view_key(bv)
+        with self._lock:
+            self._items.pop(key, None)
+            if len(self._items) >= self.LIMIT:
+                self._items.pop(next(iter(self._items)))
+            self._items[key] = (title, tuple(findings))
+
+    def get(self, bv: Any) -> Optional[Tuple[str, Tuple[Finding, ...]]]:
+        with self._lock:
+            return self._items.get(_view_key(bv))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+LAST_FINDINGS = _LastFindings()
+
+
+def _report(bv: Any, title: str, markdown: str, plaintext: str) -> None:
+    try:
+        bv.show_markdown_report(title, markdown, plaintext)
+    except Exception:  # noqa: BLE001 - fall back to the log when no report can be shown
+        binaryninja.log_info(plaintext)
+
+
+def _message(text: str, error: bool = False) -> None:
+    icon = MessageBoxIcon.ErrorIcon if error else MessageBoxIcon.InformationIcon
+    try:
+        binaryninja.show_message_box(TITLE, text, MessageBoxButtonSet.OKButtonSet, icon)
+    except Exception:  # noqa: BLE001 - headless: the log line below still records it
+        pass
+    (binaryninja.log_error if error else binaryninja.log_info)(f"{TITLE}: {text}")
+
+
+def _log_exception(what: str) -> None:
+    binaryninja.log_error(f"{TITLE}: {what} failed:\n{traceback.format_exc()}")
+
+
+def _context(compiled: CompiledRules, notes: Sequence[str], level: str, **extra: Any) -> ReportContext:
+    return ReportContext(
+        rules_active=len(compiled.rule_set.entries),
+        rejected=tuple(issue.describe() for issue in compiled.rule_set.issues),
+        notes=tuple(notes) + compiled.warnings,
+        blocked=compiled.blocked(),
+        level=_LEVEL_NAMES.get(level, level.upper()),
+        **extra,
+    )
+
+
+# ---------------------------------------------------------------------------
+# background tasks
+# ---------------------------------------------------------------------------
+
+
+class SimplifyTask(BackgroundTaskThread):
+    """Find simplifications in functions, show them and (optionally) annotate them. The IL is not changed."""
+
+    def __init__(self, bv: Any, functions: Optional[Sequence[Any]] = None, title: str = TITLE,
+                 engine: Optional[RewriteEngine] = None, annotate: Optional[bool] = None,
+                 level: Optional[str] = None, report: bool = True, parent: Any = None) -> None:
+        super().__init__(f"{TITLE}: starting", True)
+        self.parent = parent
+        self.bv = bv
+        self.functions = None if functions is None else list(functions)
+        self.title = title
+        self.engine = engine
+        self.annotate = annotate
+        self.level = level
+        self.report = report
+        self.findings: List[Finding] = []
+        self.summary = AnalysisSummary()
+        self.annotated = 0
+        self.markdown = ""
+        self.plaintext = ""
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception:  # noqa: BLE001 - a background task must never take the UI down
+            _log_exception("simplification")
+
+    def stopped(self) -> bool:
+        return bool((self.parent or self).cancelled)
+
+    def report_progress(self, text: str) -> None:
+        (self.parent or self).progress = text
+
+    def analyse(self, config: EngineConfig, engine: Any) -> Tuple[List[Any], AnalysisSummary]:
+        level = self.level or config.level
+        functions = self.functions if self.functions is not None else list(self.bv.functions)
+        analyses = []
+        expressions = errors = budget = no_il = forwarded = 0
+        cancelled = truncated = False
+        total = 0
+        for index, func in enumerate(functions):
+            if self.stopped():
+                cancelled = True
+                break
+            self.report_progress(f"{TITLE}: function {index + 1} of {len(functions)}")
+            analysis = adapter.analyze_function(
+                func, engine, config.max_iterations, config.volatile_loads, cancelled=self.stopped,
+                forward=config.forward, level=level,
+            )
+            analyses.append(analysis)
+            expressions += analysis.expressions
+            errors += analysis.errors
+            budget += analysis.budget_exhausted
+            no_il += int(analysis.no_il)
+            forwarded += analysis.forwarded
+            total += len(analysis.findings)
+            truncated = truncated or analysis.truncated
+            if analysis.cancelled:
+                cancelled = True
+                break
+            if total >= MAX_TOTAL_FINDINGS:
+                truncated = True
+                break
+        findings = sum((len(analysis.findings) for analysis in analyses), 0)
+        summary = AnalysisSummary(len(analyses), expressions, findings, errors, budget, truncated, cancelled, no_il,
+                                  forwarded)
+        return analyses, summary
+
+    def _run(self) -> None:
+        config, warnings = read_config(self.bv)
+        for warning in warnings:
+            binaryninja.log_warn(f"{TITLE}: {warning}")
+        compiled = CACHE.get(config)
+        engine = self.engine if self.engine is not None else compiled.engine
+        annotate = config.annotate if self.annotate is None else self.annotate
+        level = self.level or config.level
+        analyses, self.summary = self.analyse(config, engine)
+        if annotate and analyses and not self.summary.cancelled:
+            ledger = adapter.load_ledger(self.bv)
+            with self.bv.undoable_transaction():
+                for analysis in analyses:
+                    self.annotated += adapter.annotate_function(analysis.function, analysis.findings, ledger)
+            adapter.save_ledger(self.bv, ledger)
+        self.findings = [finding for analysis in analyses for finding in analysis.findings]
+        starts = [adapter.function_start(analysis.function) for analysis in analyses]
+        context = _context(
+            compiled, warnings, level, report_only=True,
+            annotated=self.annotated if annotate and not self.summary.cancelled else None,
+            annotate_requested=bool(annotate), workflow_rewrites=REWRITES.count(self.bv, starts),
+        )
+        self.markdown, self.plaintext = render_findings(self.title, self.findings, self.summary, context=context)
+        LAST_FINDINGS.store(self.bv, self.title, self.findings)
+        if self.report:
+            _report(self.bv, self.title, self.markdown, self.plaintext)
+        binaryninja.log_info(
+            f"{TITLE}: {len(self.findings)} simplification(s) in {len(analyses)} function(s)"
+            + (" (cancelled)" if self.summary.cancelled else "")
+        )
+
+
+class VerifyTask(BackgroundTaskThread):
+    """Re-check every active rule with the equivalence checker and report."""
+
+    def __init__(self, bv: Any, rules: Optional[Sequence[RewriteRule]] = None, title: str = f"{TITLE}: rule verification",
+                 report: bool = True, parent: Any = None) -> None:
+        super().__init__(f"{TITLE}: verifying rules", True)
+        self.parent = parent
+        self.bv = bv
+        self.rules = None if rules is None else list(rules)
+        self.title = title
+        self.report = report
+        self.results: List[Tuple[str, str, Dict[int, Any]]] = []
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception:  # noqa: BLE001
+            _log_exception("rule verification")
+
+    def _run(self) -> None:
+        config, _ = read_config(self.bv)
+        rules = self.rules if self.rules is not None else list(CACHE.get(config).rule_set.rules)
+        prover = smt.make_prover(config.smt)
+        owner = self.parent or self
+        for index, rule in enumerate(rules):
+            if owner.cancelled:
+                break
+            owner.progress = f"{TITLE}: verifying rule {index + 1} of {len(rules)}"
+            results = verify_rule_widths(rule, rule.widths or DEFAULT_WIDTHS, config.samples, prover=prover)
+            self.results.append((rule.name, rule.text, results))
+        if self.report:
+            markdown, plaintext = render_verification(self.title, self.results)
+            _report(self.bv, self.title, markdown, plaintext)
+
+
+class TestRuleTask(BackgroundTaskThread):
+    """Verify a single rule and show, in one report, where it would apply. Nothing is changed."""
+
+    def __init__(self, bv: Any, rule: RewriteRule, functions: Optional[Sequence[Any]] = None, scope: str = "") -> None:
+        super().__init__(f"{TITLE}: testing rule", True)
+        self.bv = bv
+        self.rule = rule
+        self.functions = None if functions is None else list(functions)
+        self.scope = scope
+        self.verify: Optional[VerifyTask] = None
+        self.simplify: Optional[SimplifyTask] = None
+
+    def run(self) -> None:
+        try:
+            self.verify = VerifyTask(self.bv, [self.rule], f"{TITLE}: test of {self.rule.name}", report=False,
+                                     parent=self)
+            try:
+                self.verify.run()
+            finally:
+                self.verify.finish()
+            # Constant folding and the soundness guard are off: the report shows exactly where this rule matches,
+            # even when it failed verification (the verdict at the top says so).
+            engine = RewriteEngine([self.rule], fold_constants=False)
+            title = f"{TITLE}: test of {self.rule.name}" + (f" in {self.scope}" if self.scope else "")
+            self.simplify = SimplifyTask(self.bv, self.functions, title, engine, annotate=False, report=False,
+                                         parent=self)
+            try:
+                self.simplify.run()
+            finally:
+                self.simplify.finish()
+            config, warnings = read_config(self.bv)
+            results = self.verify.results[0][2] if self.verify.results else {}
+            context = ReportContext(rules_active=1, notes=tuple(warnings), level=_LEVEL_NAMES.get(config.level, "MLIL"),
+                                    report_only=True, comments=False)
+            markdown, plaintext = render_test(title, self.rule.text, results, self.simplify.findings,
+                                              self.simplify.summary, context)
+            LAST_FINDINGS.store(self.bv, title, self.simplify.findings)
+            _report(self.bv, title, markdown, plaintext)
+        except Exception:  # noqa: BLE001
+            _log_exception("rule test")
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+
+def _guard(what: str, action: Callable[..., Any]) -> Callable[..., Any]:
+    def guarded(*args: Any) -> Any:
+        try:
+            return action(*args)
+        except Exception:  # noqa: BLE001 - commands must never raise into the UI
+            _log_exception(what)
+            return None
+
+    guarded.__name__ = getattr(action, "__name__", "command")
+    guarded.__doc__ = getattr(action, "__doc__", None)
+    return guarded
+
+
+def _valid_view(bv: Any) -> bool:
+    return bv is not None
+
+
+def _valid_function(bv: Any, func: Any) -> bool:
+    return bv is not None and func is not None
+
+
+def cmd_find_function(bv: Any, func: Any) -> SimplifyTask:
+    """Report (and annotate) every simplification in this function; the IL is not changed."""
+    task = SimplifyTask(bv, [func], f"{TITLE}: {adapter.function_name(func)}")
+    task.start()
+    return task
+
+
+def cmd_find_function_hlil(bv: Any, func: Any) -> SimplifyTask:
+    """The same on the function's HLIL (the decompiler output)."""
+    task = SimplifyTask(bv, [func], f"{TITLE}: {adapter.function_name(func)} (HLIL)", level="hlil")
+    task.start()
+    return task
+
+
+def cmd_find_all(bv: Any) -> SimplifyTask:
+    task = SimplifyTask(bv, None, f"{TITLE}: all functions")
+    task.start()
+    return task
+
+
+def _set_activity(bv: Any, func: Any, enabled: bool) -> bool:
+    try:
+        return bool(Settings().set_bool(ACTIVITY_NAME, enabled, func, SettingsScope.SettingsResourceScope))
+    except Exception:  # noqa: BLE001 - older cores or a missing activity setting
+        return False
+
+
+def _reanalyze_function(func: Any) -> None:
+    try:
+        func.reanalyze()
+    except Exception:  # noqa: BLE001
+        binaryninja.log_warn(f"{TITLE}: could not start reanalysis of {adapter.function_name(func)}")
+
+
+def cmd_rewrite_function(bv: Any, func: Any) -> bool:
+    """Enable the MLIL rewrite activity for this function and reanalyze it."""
+    name = adapter.function_name(func)
+    if not _set_activity(bv, func, True):
+        _message(
+            f"Could not enable the rewrite activity for {name}. Enable '{ACTIVITY_TITLE}' in the function's "
+            f"Function Analysis menu, or set {ACTIVITY_NAME} in Settings, then reanalyze the function.", error=True,
+        )
+        return False
+    _reanalyze_function(func)
+    _message(
+        f"{name} is being reanalyzed with the active rules rewriting its MLIL (and so its HLIL). Use 'Show IL "
+        "Rewrites Applied to Current Function' to see what changed, and 'Restore Original IL of Current Function' "
+        "to undo."
+    )
+    return True
+
+
+def cmd_restore_function(bv: Any, func: Any) -> bool:
+    """Disable the MLIL rewrite activity for this function and reanalyze it."""
+    name = adapter.function_name(func)
+    if not _set_activity(bv, func, False):
+        _message(f"Could not change the rewrite activity setting of {name}; use the function's Function Analysis "
+                 f"menu ({ACTIVITY_TITLE}).", error=True)
+        return False
+    REWRITES.record(bv, adapter.function_start(func), ())
+    _reanalyze_function(func)
+    _message(f"{name} is being reanalyzed without IL rewriting.")
+    return True
+
+
+def cmd_show_rewrites(bv: Any, func: Any) -> List[Finding]:
+    """Report what the rewrite activity changed in this function during this session."""
+    name = adapter.function_name(func)
+    start = adapter.function_start(func)
+    findings = [Finding(name, start, address, before, after, tuple(rules))
+                for address, before, after, rules in REWRITES.entries(bv, start)]
+    title = f"{TITLE}: IL rewrites in {name}"
+    summary = AnalysisSummary(functions=1, findings=len(findings))
+    preamble = ("These expressions were replaced in the MLIL (and so in the HLIL) by the rewrite activity.",)
+    if not findings:
+        preamble = (f"No rewrites were recorded for {name} in this session. Use 'Rewrite IL of Current Function' "
+                    "to enable the activity for it; rewrites made before Binary Ninja was restarted are not listed "
+                    "until the function is analysed again.",)
+    context = ReportContext(preamble=preamble)
+    markdown, plaintext = render_findings(title, findings, summary, context=context)
+    _report(bv, title, markdown, plaintext)
+    return findings
+
+
+def cmd_reanalyze(bv: Any) -> bool:
+    """Recompile the rules from the current settings and reanalyze the binary."""
+    CACHE.clear()
+    try:
+        bv.reanalyze()
+    except Exception:  # noqa: BLE001
+        _message("Could not start reanalysis; use Analysis > Reanalyze All Functions.", error=True)
+        return False
+    _message("The rules were reloaded from the current settings and every function is being reanalyzed. "
+             "Functions with the rewrite activity enabled are rewritten with the new rules.")
+    return True
+
+
+def cmd_verify_rules(bv: Any) -> VerifyTask:
+    task = VerifyTask(bv)
+    task.start()
+    return task
+
+
+def cmd_show_rules(bv: Any) -> CompiledRules:
+    config, warnings = read_config(bv)
+    compiled = CACHE.get(config)
+    title = f"{TITLE}: active rules"
+    markdown, plaintext = render_rules(title, compiled.rule_set, compiled.blocked())
+    notes = list(warnings) + list(compiled.warnings)
+    if notes:
+        markdown += "\n## Settings\n\n" + "\n".join(f"- {md_text(line)}" for line in notes) + "\n"
+        plaintext += "\nSettings:\n" + "\n".join(f"- {line}" for line in notes) + "\n"
+    _report(bv, title, markdown, plaintext)
+    return compiled
+
+
+def _text_input(prompt: str) -> Optional[str]:
+    value = binaryninja.get_text_line_input(prompt, TITLE)
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
+def _ask_rule() -> Optional[RewriteRule]:
+    text = _text_input(TEST_RULE_PROMPT)
+    if text is None:
+        return None
+    try:
+        return parse_rule(text, "test")
+    except ParseError as exc:
+        binaryninja.show_message_box(TITLE, f"Invalid rule: {exc}", MessageBoxButtonSet.OKButtonSet, MessageBoxIcon.ErrorIcon)
+        return None
+
+
+def cmd_test_rule(bv: Any) -> Optional[TestRuleTask]:
+    rule = _ask_rule()
+    if rule is None:
+        return None
+    task = TestRuleTask(bv, rule)
+    task.start()
+    return task
+
+
+def cmd_test_rule_function(bv: Any, func: Any) -> Optional[TestRuleTask]:
+    rule = _ask_rule()
+    if rule is None:
+        return None
+    task = TestRuleTask(bv, rule, [func], adapter.function_name(func))
+    task.start()
+    return task
+
+
+def _path(value: Any) -> Optional[str]:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value
+
+
+_EXPORT_CHOICES = ("Rules from settings and the rules file", "All active rules, including bundled packs")
+
+
+def cmd_export_rules(bv: Any) -> Optional[str]:
+    config, _ = read_config(bv)
+    compiled = CACHE.get(config)
+    entries = compiled.rule_set.entries
+    user = compiled.rule_set.user_entries
+    choice = 0
+    if user and len(user) != len(entries):
+        answer = binaryninja.get_choice_input("Rules to export", TITLE, list(_EXPORT_CHOICES))
+        if answer is None:
+            return None
+        choice = 1 if answer == 1 else 0
+    elif not user:
+        choice = 1
+    path = _path(binaryninja.get_save_filename_input("Export rules to", "*.rules", "il-rewrite.rules"))
+    if path is None:
+        return None
+    chosen = entries if choice == 1 else user
+    header = f"{TITLE} rules (exported)"
+    if choice == 1:
+        header += "\nBundled rules are included; when this file is loaded they are skipped while their pack is on."
+    text = format_rules([entry.rule for entry in chosen], header=header)
+    try:
+        write_text_file(path, text)
+    except IlRewriteError as exc:
+        binaryninja.show_message_box(TITLE, str(exc), MessageBoxButtonSet.OKButtonSet, MessageBoxIcon.ErrorIcon)
+        return None
+    _message(f"Exported {len(chosen)} rule(s) to {path}. Set 'Rules file' (ilRewrite.rulesFile) to this path to load "
+             "them.")
+    return path
+
+
+def cmd_export_findings(bv: Any) -> Optional[str]:
+    last = LAST_FINDINGS.get(bv)
+    if last is None:
+        _message("There are no findings to export yet. Run a Find Simplifications command first.")
+        return None
+    title, findings = last
+    path = _path(binaryninja.get_save_filename_input("Export findings to (.csv or .json)", "*.csv",
+                                                     "il-rewrite-findings.csv"))
+    if path is None:
+        return None
+    text = findings_json(findings) if path.lower().endswith(".json") else findings_csv(findings)
+    try:
+        write_text_file(path, text)
+    except IlRewriteError as exc:
+        binaryninja.show_message_box(TITLE, str(exc), MessageBoxButtonSet.OKButtonSet, MessageBoxIcon.ErrorIcon)
+        return None
+    _message(f"Exported {len(findings)} finding(s) of '{title}' to {path}.")
+    return path
+
+
+def cmd_clear_annotations(bv: Any) -> int:
+    with bv.undoable_transaction():
+        removed = adapter.clear_annotations(bv)
+    if removed:
+        _message(f"Removed IL Rewrite comments at {removed} address(es). Your own comment text was kept; "
+                 "Undo restores them.")
+    else:
+        _message("No IL Rewrite comments were found.")
+    return removed
+
+
+COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], ...] = (
+    ("function", MENU + "Find Simplifications in Current Function",
+     "Report every expression of this function's MLIL that the active rules simplify, and comment it "
+     "(the IL itself is not changed).",
+     cmd_find_function, _valid_function),
+    ("function", MENU + "Find Simplifications in Current Function (HLIL)",
+     "Report every expression of this function's HLIL (the decompiler output) that the active rules simplify "
+     "(the IL itself is not changed).",
+     cmd_find_function_hlil, _valid_function),
+    ("view", MENU + "Find Simplifications in All Functions",
+     "Report, in a cancellable background task, every expression in every function that the active rules "
+     "simplify (the IL itself is not changed).",
+     cmd_find_all, _valid_view),
+    ("function", MENU + "Rewrite IL of Current Function",
+     "Enable the MLIL rewrite activity for this function and reanalyze it, so its MLIL and HLIL show the "
+     "simplified expressions.",
+     cmd_rewrite_function, _valid_function),
+    ("function", MENU + "Restore Original IL of Current Function",
+     "Disable the MLIL rewrite activity for this function and reanalyze it.",
+     cmd_restore_function, _valid_function),
+    ("function", MENU + "Show IL Rewrites Applied to Current Function",
+     "List the expressions the rewrite activity replaced in this function, with the rules that fired.",
+     cmd_show_rewrites, _valid_function),
+    ("view", MENU + "Reanalyze with Current Rules",
+     "Reload the rules from the current settings and reanalyze every function (needed after rules change).",
+     cmd_reanalyze, _valid_view),
+    ("view", MENU + "Verify Active Rules",
+     "Check every active rule for equivalence at its widths and report the results with counterexamples.",
+     cmd_verify_rules, _valid_view),
+    ("view", MENU + "Show Active Rules",
+     "List the active rules, the rules that were rejected (with the reason) and blocked uses.",
+     cmd_show_rules, _valid_view),
+    ("view", MENU + "Test a Rule...",
+     "Verify a rule you type and report where it would apply in the whole binary, without changing anything.",
+     cmd_test_rule, _valid_view),
+    ("function", MENU + "Test a Rule on Current Function...",
+     "Verify a rule you type and report where it would apply in this function, without changing anything.",
+     cmd_test_rule_function, _valid_function),
+    ("view", MENU + "Export Rules...",
+     "Write your rules (or all active rules) to a rules file that the Rules file setting can load.",
+     cmd_export_rules, _valid_view),
+    ("view", MENU + "Export Last Findings...",
+     "Save the findings of the last Find Simplifications or Test a Rule report as CSV or JSON.",
+     cmd_export_findings, _valid_view),
+    ("view", MENU + "Remove IL Rewrite Comments",
+     "Remove the '[il-rewrite]' comment lines this plugin wrote (your own comment text is kept).",
+     cmd_clear_annotations, _valid_view),
+)
+
+
+# ---------------------------------------------------------------------------
+# workflow activity
+# ---------------------------------------------------------------------------
+
+
+def activity_action(context: Any) -> None:
+    """Workflow activity: rewrite the function's MLIL with the active rules (re-entrant)."""
+    try:
+        view = context.view
+        config, _ = read_config(view)
+        compiled = CACHE.get(config)
+        rewriter = adapter.rewrite_mlil(context, compiled.engine, config.max_iterations, config.volatile_loads,
+                                        config.forward)
+        function = context.function
+        changed = REWRITES.record(view, adapter.function_start(function), rewriter.log)
+        if rewriter.rewrites and changed:
+            name = adapter.function_name(function)
+            binaryninja.log_info(
+                f"{TITLE}: {rewriter.rewrites} rewrite(s) in {name} "
+                "(Show IL Rewrites Applied to Current Function lists them)"
+            )
+    except Exception:  # noqa: BLE001 - leave the analysis untouched on any failure
+        _log_exception("workflow activity")
+
+
+def _activity_configuration() -> str:
+    return json.dumps({
+        "name": ACTIVITY_NAME,
+        "title": ACTIVITY_TITLE,
+        "description": "Rewrites Medium Level IL with the active IL Rewrite Rules before High Level IL is generated.",
+        "eligibility": {"auto": {"default": False}},
+    })
+
+
+def _register_workflow() -> List[str]:
+    registered: List[str] = []
+    try:
+        activity = Activity(_activity_configuration(), action=activity_action)
+    except Exception:  # noqa: BLE001 - workflows are optional
+        binaryninja.log_warn(f"{TITLE}: workflow API unavailable; the MLIL rewrite activity is not registered")
+        return registered
+    for name in WORKFLOW_NAMES:
+        try:
+            if name not in Workflow:
+                continue
+            workflow = Workflow(name).clone(name)
+            workflow.register_activity(activity)
+            if not workflow.insert_after(WORKFLOW_ANCHOR, [ACTIVITY_NAME]):
+                binaryninja.log_warn(f"{TITLE}: {name} has no {WORKFLOW_ANCHOR} step; activity not added")
+                continue
+            if workflow.register():
+                registered.append(name)
+            else:
+                binaryninja.log_warn(f"{TITLE}: could not register workflow {name}")
+        except Exception:  # noqa: BLE001
+            binaryninja.log_warn(f"{TITLE}: could not extend workflow {name}:\n{traceback.format_exc()}")
+    return registered
+
+
+# ---------------------------------------------------------------------------
+# registration
+# ---------------------------------------------------------------------------
+
+
+def _register_settings() -> None:
+    settings = Settings()
+    settings.register_group(GROUP, TITLE)
+    for key, properties in SETTINGS:
+        if not settings.register_setting(key, json.dumps(properties)):
+            binaryninja.log_warn(f"{TITLE}: could not register setting {key}")
+
+
+def register() -> bool:
+    """Register settings, commands and the workflow activity once; later calls return ``False``."""
+    global _REGISTERED
+    if _REGISTERED:
+        return False
+    _REGISTERED = True
+    _register_settings()
+    for kind, name, description, action, is_valid in COMMANDS:
+        guarded = _guard(name, action)
+        if kind == "function":
+            PluginCommand.register_for_function(name, description, guarded, is_valid)
+        else:
+            PluginCommand.register(name, description, guarded, is_valid)
+    _register_workflow()
+    return True
