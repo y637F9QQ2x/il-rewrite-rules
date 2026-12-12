@@ -32,7 +32,17 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 import binaryninja
 
 from .core import sugar
-from .core.annotate import METADATA_KEY, Ledger, annotation_line, has_annotations, merge_annotations, parse_ledger, strip_annotations
+from .core.annotate import (
+    LEGACY_METADATA_KEY,
+    METADATA_KEY,
+    Ledger,
+    annotation_line,
+    has_annotations,
+    ledger_is_newer,
+    merge_annotations,
+    parse_ledger,
+    strip_annotations,
+)
 from .core.canonical import is_comparison
 from .core.errors import ExprError, IlRewriteError
 from .core.expr import COMPARISON_OPS, BinOp, Call, Const, Expr, Load, Op, Opaque, Phi, Store, UnaryOp, Var, iter_nodes
@@ -67,9 +77,12 @@ __all__ = [
     "rewrite_mlil",
     "display_text",
     "MAX_FINDINGS_PER_FUNCTION",
+    "NEWER_LEDGER_MESSAGE",
 ]
 
 MAX_FINDINGS_PER_FUNCTION = 5000
+NEWER_LEDGER_MESSAGE = ("the annotation ledger was written by a newer version of IL Rewrite Rules; update the plugin "
+                        "to change or remove its comments")
 _MAX_HLIL_NODES = 500_000
 _IDENTITY_DEPTH = 6
 
@@ -193,6 +206,15 @@ H_TEST_BIT_OPS = _hops("HLIL_TEST_BIT")
 H_OVERFLOW_OPS = _hops("HLIL_ADD_OVERFLOW")
 H_UNIQUE_OPS = _hops("HLIL_UNDEF", "HLIL_UNIMPL", "HLIL_UNIMPL_MEM", "HLIL_BP", "HLIL_TRAP", "HLIL_INTRINSIC",
                      "HLIL_INTRINSIC_SSA", "HLIL_SYSCALL", "HLIL_SYSCALL_SSA")
+#: Calls and assignments.  HLIL folds them into expressions (``f() - f()``,
+#: ``(x = a) + 1``); nested inside an expression, two of these never compare
+#: equal, since each evaluation may give a different value.
+H_SIDE_EFFECT_OPS = H_CALL_OPS | _hops("HLIL_ASSIGN", "HLIL_ASSIGN_UNPACK", "HLIL_ASSIGN_MEM_SSA",
+                                       "HLIL_ASSIGN_UNPACK_MEM_SSA")
+#: Memory reads other than plain dereferences (``s.f``, ``p->f``, ``a[i]``);
+#: with ``volatileLoads`` on, two of these never compare equal either.
+H_FIELD_READ_OPS = _hops("HLIL_STRUCT_FIELD", "HLIL_DEREF_FIELD", "HLIL_DEREF_FIELD_SSA", "HLIL_ARRAY_INDEX",
+                         "HLIL_ARRAY_INDEX_SSA")
 #: HLIL operations converted as values (everything else is a statement or an opaque leaf).
 H_VALUE_OPS = (
     frozenset(H_BINARY) | frozenset(H_UNARY) | frozenset(H_DOUBLE) | frozenset(H_CARRY) | H_VAR_OPS | H_SSA_VAR_OPS
@@ -724,6 +746,10 @@ class HlilConverter(_Converter):
     def _build(self, instr: Any, depth: int, conversion: Conversion) -> Expr:
         operation = instr.operation
         width = self._width(instr)
+        if depth > 1 and operation in H_SIDE_EFFECT_OPS:
+            # A root call stays a Call (call rules see it); a nested one is a unique leaf whose operands are
+            # analysed as roots of their own.
+            return self._opaque(instr, conversion, unique=True, defer_children=True)
         if operation in H_VAR_OPS:
             node: Expr = self._variable(instr.var, width, conversion)
         elif operation in H_SSA_VAR_OPS:
@@ -755,6 +781,8 @@ class HlilConverter(_Converter):
             if not width or high.width != low.width or high.width * 2 != width:
                 raise _NotModeled()
             node = sugar.split(high, low, width)
+        elif operation in H_FIELD_READ_OPS and self.volatile_loads:
+            return self._opaque(instr, conversion, unique=True, defer_children=True)
         else:
             return self._opaque(instr, conversion, unique=operation in H_UNIQUE_OPS,
                                 defer_children=bool(sub_expressions(instr)))
@@ -1093,27 +1121,64 @@ def _analyze_hlil(analyzer: _Analyzer, func: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-def load_ledger(bv: Any) -> Ledger:
+def _query_metadata(bv: Any, key: str) -> Tuple[bool, Any]:
+    """``(found, value)`` for one view metadata key; unreadable metadata counts as absent."""
     try:
-        value = bv.query_metadata(METADATA_KEY)
+        return True, bv.query_metadata(key)
     except KeyError:
-        value = None
+        return False, None
     except Exception:  # noqa: BLE001 - unreadable metadata is treated as absent
-        value = None
-    ledger, dropped = parse_ledger(value)
+        return False, None
+
+
+def load_ledger(bv: Any) -> Ledger:
+    """The view's annotation ledger; a read-only empty one when a newer plugin version wrote it.
+
+    The ledger that earlier releases stored under ``LEGACY_METADATA_KEY`` is
+    merged in, so the comments they wrote can still be replaced and removed;
+    :func:`save_ledger` then keeps everything under ``METADATA_KEY`` alone.
+    Missing, corrupt or partly malformed values are tolerated.
+    """
+    values = [value for found, value in (_query_metadata(bv, METADATA_KEY), _query_metadata(bv, LEGACY_METADATA_KEY))
+              if found]
+    if any(ledger_is_newer(value) for value in values):
+        binaryninja.log_warn(f"IL Rewrite Rules: {NEWER_LEDGER_MESSAGE}")
+        return Ledger(read_only=True)
+    ledger = Ledger()
+    dropped = 0
+    for value in values:
+        part, lost = parse_ledger(value)
+        dropped += lost
+        for function, address in part.sites():
+            if not ledger.add(function, address):
+                dropped += 1
     if dropped:
         binaryninja.log_warn(f"IL Rewrite Rules: ignored {dropped} malformed annotation record(s)")
     return ledger
 
 
+def _remove_metadata(bv: Any, key: str) -> None:
+    if not _query_metadata(bv, key)[0]:
+        return
+    try:
+        bv.remove_metadata(key)
+    except KeyError:
+        pass
+
+
 def save_ledger(bv: Any, ledger: Ledger) -> None:
+    """Store ``ledger`` (or remove the metadata when it is empty); a read-only ledger is never written.
+
+    The ledger of earlier releases is removed only after the merged ledger was
+    stored under the current key, so a failed write loses nothing.
+    """
+    if ledger.read_only:
+        return
     if len(ledger):
         bv.store_metadata(METADATA_KEY, ledger.to_metadata())
     else:
-        try:
-            bv.remove_metadata(METADATA_KEY)
-        except KeyError:
-            pass
+        _remove_metadata(bv, METADATA_KEY)
+    _remove_metadata(bv, LEGACY_METADATA_KEY)
 
 
 def _strip_at(func: Any, address: int) -> bool:
@@ -1146,18 +1211,36 @@ def annotate_function(func: Any, findings: Sequence[Finding], ledger: Ledger) ->
     return len(grouped)
 
 
-def clear_annotations(bv: Any) -> int:
-    """Remove every annotation recorded in the ledger; returns how many comments changed."""
+def clear_annotations(bv: Any, cancelled: Optional[Callable[[], bool]] = None,
+                      progress: Optional[Callable[[int, int], None]] = None) -> int:
+    """Remove every annotation recorded in the ledger; returns how many comments changed.
+
+    ``cancelled`` is polled once per function: a cancelled run stops there and
+    keeps the sites it did not reach in the ledger, so a later run removes
+    them.  ``progress(done, total)`` is called for every function.  A ledger
+    written by a newer version of the plugin is left alone (0 is returned).
+    """
     ledger = load_ledger(bv)
+    if ledger.read_only:
+        return 0
+    functions = ledger.functions()
+    remaining = Ledger()
     removed = 0
-    for start in ledger.functions():
+    for index, start in enumerate(functions):
+        if cancelled is not None and cancelled():
+            for rest in functions[index:]:
+                for address in ledger.addresses(rest):
+                    remaining.add(rest, address)
+            break
+        if progress is not None:
+            progress(index + 1, len(functions))
         func = bv.get_function_at(start)
         if func is None:
             continue
         for address in ledger.addresses(start):
             if _strip_at(func, address):
                 removed += 1
-    save_ledger(bv, Ledger())
+    save_ledger(bv, remaining)
     return removed
 
 
@@ -1304,7 +1387,16 @@ class MlilRewriter:
 
     @staticmethod
     def _root_size(before: Expr, after: Expr, parent: Any, root_size: int) -> Optional[int]:
-        """Size of the emitted root: a comparison replaced by a value takes its consumer's size."""
+        """Size of the emitted root (``None``: the candidate cannot be emitted).
+
+        A comparison replaced by a value takes its consumer's size.  A value
+        replaced by a comparison (``(a == b) | 0`` => ``a == b``) takes the
+        comparison's operand size, as every MLIL comparison has; its boolean
+        is then consumed at the size the original root had.  An unknown
+        operand width skips the candidate.
+        """
+        if is_comparison(after) and not is_comparison(before) and not isinstance(after, (Store, Call)):
+            return after.width // 8 if after.width and after.width % 8 == 0 else None
         if not is_comparison(before) or is_comparison(after) or isinstance(after, (Store, Call)):
             return root_size
         try:

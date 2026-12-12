@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 import binaryninja as bn
 from _mlil import FunctionBuilder, build
 from il_rewrite import bn_adapter as adapter
-from il_rewrite.core.annotate import METADATA_KEY, TAG, Ledger
+from il_rewrite.core.annotate import LEDGER_FORMAT, LEGACY_METADATA_KEY, METADATA_KEY, TAG, Ledger
 from il_rewrite.core.expr import META_OPS, BinOp, Call, Const, Load, Op, Opaque, Phi, Store, UnaryOp, Var
 from il_rewrite.core.limits import MAX_DEPTH
 from il_rewrite.core.pattern import parse_expr
@@ -315,6 +317,130 @@ class TestAnnotations:
         bv.store_metadata(METADATA_KEY, Ledger({0x1000: [0x1000], 0x5000: [0x5004]}).to_metadata())
         assert adapter.clear_annotations(bv) == 0
         assert func.comments == {0x1000: "user only"}
+
+    NEWER = {"format": LEDGER_FORMAT, "version": 2, "sites": [[0, 4]]}
+    """A ledger as a later release of the plugin might write it."""
+
+    def test_a_ledger_from_a_newer_version_is_never_overwritten(self):
+        b = build([("assign", "r", "a ^ a")])
+        bv, _ = view_with(b)
+        bv.store_metadata(METADATA_KEY, self.NEWER)
+        ledger = adapter.load_ledger(bv)
+        assert ledger.read_only and len(ledger) == 0
+        assert any("newer version of IL Rewrite Rules" in text for level, text, _ in bn.LOG if level == "warn")
+        ledger.add(0x1000, 0x1000)
+        adapter.save_ledger(bv, ledger)
+        assert bv.metadata[METADATA_KEY] == self.NEWER
+        assert adapter.clear_annotations(bv) == 0
+        assert bv.metadata[METADATA_KEY] == self.NEWER
+
+    def test_find_and_remove_leave_a_newer_ledger_and_its_comments_alone(self, plugin_env):
+        b = build([("assign", "r", "a ^ a")])
+        bv, func = view_with(b)
+        comment = f"{TAG} written by a newer version"
+        func.set_comment_at(0x1000, comment)
+        bv.store_metadata(METADATA_KEY, self.NEWER)
+        stored = json.dumps(bv.metadata[METADATA_KEY], sort_keys=True)
+        task = plugin_env.cmd_find_function(bv, func)
+        assert len(task.findings) == 1 and task.annotated == 0 and bv.transactions == 0
+        assert json.dumps(bv.metadata[METADATA_KEY], sort_keys=True) == stored
+        assert func.comments == {0x1000: comment}
+        assert "comments not written: the annotation ledger was written by a newer version" in bv.reports[-1][2]
+        assert plugin_env.cmd_clear_annotations(bv).result == 0
+        assert json.dumps(bv.metadata[METADATA_KEY], sort_keys=True) == stored
+        assert func.comments == {0x1000: comment}
+
+    def test_cancelled_clear_keeps_the_sites_it_did_not_reach(self):
+        bv = bn.BinaryView(b"\x00" * 0x400, start=0x1000)
+        functions = []
+        for start in (0x1000, 0x1100, 0x1200):
+            func = bv.add_function(start, f"sub_{start:x}", build([("assign", "r", "a ^ a")], address=start).mlil)
+            func.set_comment_at(start, f"{TAG} x")
+            functions.append(func)
+        bv.store_metadata(METADATA_KEY, Ledger({0x1000: [0x1000], 0x1100: [0x1100], 0x1200: [0x1200]}).to_metadata())
+        polls = []
+        progress = []
+
+        def cancelled():
+            polls.append(True)
+            return len(polls) > 1
+
+        assert adapter.clear_annotations(bv, cancelled, lambda done, total: progress.append((done, total))) == 1
+        assert progress == [(1, 3)] and len(polls) == 2
+        assert bv.metadata[METADATA_KEY]["sites"] == [[0x1100, 0x1100], [0x1200, 0x1200]]
+        assert functions[0].comments == {} and all(func.comments for func in functions[1:])
+        assert adapter.clear_annotations(bv) == 2 and METADATA_KEY not in bv.metadata
+
+    def test_the_ledger_key_follows_the_package_name(self):
+        assert METADATA_KEY == "il_rewrite.state" and LEGACY_METADATA_KEY == "il_rewrite.annotations"
+
+    def test_a_ledger_saved_by_an_earlier_release_is_read_and_moved(self):
+        b = build([("assign", "r", "a ^ a"), ("assign", "s", "b - b")])
+        bv, func = view_with(b)
+        func.set_comment_at(0x1004, f"{TAG} old")
+        bv.store_metadata(LEGACY_METADATA_KEY, Ledger({0x1000: [0x1004]}).to_metadata())
+        ledger = adapter.load_ledger(bv)
+        assert ledger.sites() == [(0x1000, 0x1004)] and not ledger.read_only
+        adapter.save_ledger(bv, ledger)
+        assert bv.metadata[METADATA_KEY]["sites"] == [[0x1000, 0x1004]]
+        assert LEGACY_METADATA_KEY not in bv.metadata
+        assert adapter.clear_annotations(bv) == 1 and func.comments == {}
+        assert METADATA_KEY not in bv.metadata and LEGACY_METADATA_KEY not in bv.metadata
+
+    def test_both_ledgers_are_merged_so_no_comment_is_orphaned(self):
+        bv = bn.BinaryView(b"\x00" * 0x400, start=0x1000)
+        functions = []
+        for start in (0x1000, 0x1100):
+            func = bv.add_function(start, f"sub_{start:x}", build([("assign", "r", "a ^ a")], address=start).mlil)
+            func.set_comment_at(start, f"mine\n{TAG} x")
+            functions.append(func)
+        bv.store_metadata(METADATA_KEY, Ledger({0x1000: [0x1000]}).to_metadata())
+        bv.store_metadata(LEGACY_METADATA_KEY, Ledger({0x1000: [0x1000], 0x1100: [0x1100]}).to_metadata())
+        assert adapter.load_ledger(bv).sites() == [(0x1000, 0x1000), (0x1100, 0x1100)]
+        assert adapter.clear_annotations(bv) == 2
+        assert [func.comments for func in functions] == [{0x1000: "mine"}, {0x1100: "mine"}]
+        assert METADATA_KEY not in bv.metadata and LEGACY_METADATA_KEY not in bv.metadata
+
+    def test_find_moves_an_old_ledger_to_the_new_key(self, plugin_env):
+        b = build([("assign", "r", "a ^ a")])
+        bv, func = view_with(b)
+        bv.store_metadata(LEGACY_METADATA_KEY, Ledger({0x1000: [0x1000]}).to_metadata())
+        task = plugin_env.cmd_find_function(bv, func)
+        assert task.annotated == 1
+        assert bv.metadata[METADATA_KEY]["sites"] == [[0x1000, 0x1000]] and LEGACY_METADATA_KEY not in bv.metadata
+
+    def test_a_corrupt_old_ledger_is_tolerated_and_dropped_on_save(self):
+        bv = bn.BinaryView(b"")
+        bv.store_metadata(LEGACY_METADATA_KEY, "not a ledger")
+        bv.store_metadata(METADATA_KEY, Ledger({0x1000: [0x1000]}).to_metadata())
+        ledger = adapter.load_ledger(bv)
+        assert ledger.sites() == [(0x1000, 0x1000)]
+        assert any("malformed" in line for level, line, _ in bn.LOG if level == "warn")
+        adapter.save_ledger(bv, ledger)
+        assert bv.metadata[METADATA_KEY]["sites"] == [[0x1000, 0x1000]] and LEGACY_METADATA_KEY not in bv.metadata
+
+    def test_a_newer_ledger_under_either_key_leaves_both_alone(self):
+        bv = bn.BinaryView(b"")
+        old = Ledger({0x1000: [0x1000]}).to_metadata()
+        bv.store_metadata(METADATA_KEY, self.NEWER)
+        bv.store_metadata(LEGACY_METADATA_KEY, old)
+        ledger = adapter.load_ledger(bv)
+        assert ledger.read_only and len(ledger) == 0
+        adapter.save_ledger(bv, ledger)
+        assert adapter.clear_annotations(bv) == 0
+        assert bv.metadata == {METADATA_KEY: self.NEWER, LEGACY_METADATA_KEY: old}
+
+    def test_a_failed_write_keeps_the_old_ledger(self):
+        class ReadOnlyDatabase(bn.BinaryView):
+            def store_metadata(self, key, md, flags=None, isAuto=None):
+                raise RuntimeError("database is read-only")
+
+        bv = ReadOnlyDatabase(b"")
+        old = Ledger({0x1000: [0x1000]}).to_metadata()
+        bv.metadata[LEGACY_METADATA_KEY] = old
+        with pytest.raises(RuntimeError):
+            adapter.save_ledger(bv, adapter.load_ledger(bv))
+        assert bv.metadata == {LEGACY_METADATA_KEY: old}
 
     def test_findings_from_other_functions_group_by_address(self):
         b = build([("assign", "r", "a + 1")])

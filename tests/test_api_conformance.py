@@ -95,6 +95,7 @@ SIGNATURES = [
     ("plugin.py", "BackgroundTask", "finish", []),
     ("settings.py", "Settings", "register_group", ["group", "title"]),
     ("settings.py", "Settings", "register_setting", ["key", "properties"]),
+    ("settings.py", "Settings", "contains", ["key"]),
     ("settings.py", "Settings", "get_bool", ["key", "resource"]),
     ("settings.py", "Settings", "get_integer", ["key", "resource"]),
     ("settings.py", "Settings", "get_string", ["key", "resource"]),
@@ -291,8 +292,10 @@ def test_adapter_hlil_and_extra_tables_use_real_operation_names():
     real_mlil = _enum_values("enums.py", "MediumLevelILOperation")
     hlil_tables = (bn_adapter.H_BINARY, bn_adapter.H_UNARY, bn_adapter.H_DOUBLE, bn_adapter.H_CARRY)
     assert all(hlil_tables)
-    for table in hlil_tables + (bn_adapter.H_VALUE_OPS, bn_adapter.H_UNIQUE_OPS):
+    for table in hlil_tables + (bn_adapter.H_VALUE_OPS, bn_adapter.H_UNIQUE_OPS, bn_adapter.H_SIDE_EFFECT_OPS,
+                                bn_adapter.H_FIELD_READ_OPS):
         assert {op.name for op in table} <= set(real_hlil)
+    assert len(bn_adapter.H_SIDE_EFFECT_OPS) == 7 and len(bn_adapter.H_FIELD_READ_OPS) == 5
     assert len(bn_adapter.DOUBLE) == 6 and len(bn_adapter.CARRY) == 4
     for table in (bn_adapter.DOUBLE, bn_adapter.CARRY):
         assert {op.name for op in table} <= set(real_mlil)

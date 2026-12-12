@@ -29,7 +29,6 @@ from . import smt
 from .core.config import DEFAULT_SAMPLES, ITERATIONS_RANGE, LEVELS, SAMPLES_RANGE, EngineConfig, normalize_config
 from .core.equivalence import DEFAULT_WIDTHS, verify_rule_widths
 from .core.errors import ConfigError, IlRewriteError, ParseError
-from .core.fileio import file_signature, read_text_file, write_text_file
 from .core.guard import RuleGuard
 from .core.report import (
     AnalysisSummary,
@@ -46,6 +45,7 @@ from .core.report import (
 from .core.rewriter import RewriteEngine, RewriteRule, parse_rule
 from .core.rule_packs import DEFAULT_PACKS, PACK_DESCRIPTIONS, PACK_NAMES
 from .core.ruleset import RuleSet, build_rule_set, format_rules, make_guard
+from .fileio import file_signature, read_text_file, write_text_file
 
 __all__ = [
     "register",
@@ -59,6 +59,7 @@ __all__ = [
     "SimplifyTask",
     "VerifyTask",
     "TestRuleTask",
+    "CommandTask",
     "cmd_find_function",
     "cmd_find_function_hlil",
     "cmd_find_all",
@@ -76,12 +77,19 @@ __all__ = [
     "activity_action",
     "COMMANDS",
     "SETTINGS",
+    "GROUP",
+    "LEGACY_GROUP",
     "ACTIVITY_NAME",
 ]
 
 _REGISTERED = False
 
-GROUP = "ilRewrite"
+#: Settings group; every key is ``il_rewrite.<name>``.
+GROUP = "il_rewrite"
+#: The group earlier releases used.  Each setting lists its old key (``ilRewrite.<name>``) under
+#: ``aliases``, Binary Ninja's schema property for deprecated keys, so values saved under the old
+#: names (user settings, project settings and databases) keep applying after an upgrade.
+LEGACY_GROUP = "ilRewrite"
 TITLE = "IL Rewrite Rules"
 MENU = "IL Rewrite Rules\\"
 ACTIVITY_NAME = "analysis.plugins.ilRewriteRules"
@@ -100,14 +108,15 @@ def _setting(title: str, kind: str, default: Any, description: str, **extra: Any
     return properties
 
 
-SETTINGS: Tuple[Tuple[str, dict], ...] = (
-    ("ilRewrite.packs", _setting(
+#: ``(name, schema)`` of every setting; :data:`SETTINGS` adds the group prefix and the old key as an alias.
+_DEFINITIONS: Tuple[Tuple[str, dict], ...] = (
+    ("packs", _setting(
         "Rule packs", "array", list(DEFAULT_PACKS),
         "Bundled rule packs to apply. The test suite checks every bundled rule at 8, 16, 32 and 64 bits; at any "
         "other width a rule is checked the first time it would fire there.",
         enum=list(PACK_NAMES), enumDescriptions=[PACK_DESCRIPTIONS[name] for name in PACK_NAMES], sorted=False,
     )),
-    ("ilRewrite.userRules", _setting(
+    ("userRules", _setting(
         "User rules", "array", [],
         "Extra rules, one per entry, written as 'name: pattern => replacement' (the name is optional), "
         "for example 'mine: (?x | ?y) - (?x & ?y) => ?x ^ ?y'. Wildcards: ?x (any expression), ?x:var, "
@@ -115,63 +124,70 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "on constants and '@ 32' to restrict a rule to some widths. Reanalyze functions after changing rules.",
         sorted=False,
     )),
-    ("ilRewrite.rulesFile", _setting(
+    ("rulesFile", _setting(
         "Rules file", "string", "",
         "Path of a UTF-8 text file with one rule per line ('#' starts a comment). Leave empty for none. The file "
         "is read again when it changes.",
         ignore=_USER_SCOPE_ONLY, uiSelectionAction="file",
     )),
-    ("ilRewrite.verifyUserRules", _setting(
+    ("verifyUserRules", _setting(
         "Verify user rules", "boolean", True,
         "Before using a user or file rule, compare both sides on random inputs (exhaustively where the inputs "
         "are small) at 8, 16, 32 and 64 bits, or at the widths listed after '@', with every width of extension "
         "operands and shift amounts; reject the rule if they ever differ. Uses at other widths are checked the "
         "first time they occur. Turn off only for rules you have proven yourself.",
+        ignore=_USER_SCOPE_ONLY,
     )),
-    ("ilRewrite.smtProof", _setting(
+    ("smtProof", _setting(
         "Prove rules with z3", "boolean", True,
         "If the z3 Python package (z3-solver) can be imported by Binary Ninja's Python, also ask z3 to prove "
         "every rule check that sampling passed (at most 1 s per check and 8 s per rule in a session). Proved checks are "
         "reported as proved; a counterexample z3 finds rejects the rule once evaluating both sides confirms it. "
         "Without z3 this setting has no effect.",
     )),
-    ("ilRewrite.verifySamples", _setting(
+    ("verifySamples", _setting(
         "Verification samples", "number", DEFAULT_SAMPLES,
         "Random samples per width and operand-width combination used to verify a rule.",
         minValue=SAMPLES_RANGE[0], maxValue=SAMPLES_RANGE[1],
     )),
-    ("ilRewrite.maxIterations", _setting(
+    ("maxIterations", _setting(
         "Maximum rounds", "number", 100,
         "Rewriting rounds per expression before the engine stops.",
         minValue=ITERATIONS_RANGE[0], maxValue=ITERATIONS_RANGE[1],
     )),
-    ("ilRewrite.foldConstants", _setting(
+    ("foldConstants", _setting(
         "Fold constants", "boolean", True,
         "Evaluate operations whose operands are all constants (for example 0 + 5 after a rule fired).",
     )),
-    ("ilRewrite.volatileLoads", _setting(
+    ("volatileLoads", _setting(
         "Treat loads as volatile", "boolean", False,
         "Never treat two memory reads as equal (for memory-mapped I/O); rules that repeat a wildcard then "
         "do not match across loads.",
     )),
-    ("ilRewrite.forwardTemporaries", _setting(
+    ("forwardTemporaries", _setting(
         "Look through temporaries", "boolean", True,
         "Also match MLIL expressions together with the single-use temporaries they read (through MLIL SSA), so "
         "code spread over several statements, such as t = a & b; return (a ^ b) + t * 2, is found. A result is "
         "reported, or emitted by the rewrite activity, only when it is smaller than simplifying each statement "
         "on its own.",
     )),
-    ("ilRewrite.analysisLevel", _setting(
+    ("analysisLevel", _setting(
         "Find commands analyse", "string", "mlil",
         "IL that 'Find Simplifications' examines. HLIL already has single-use temporaries folded in, which is "
         "what the decompiler shows; the MLIL rewrite activity always works on MLIL.",
         enum=list(LEVELS), enumDescriptions=["Medium Level IL", "High Level IL (the decompiler output)"],
     )),
-    ("ilRewrite.annotate", _setting(
+    ("annotate", _setting(
         "Annotate findings", "boolean", True,
         "Write a comment at every simplified expression when a Find Simplifications command runs. "
         "Earlier annotations are replaced; your own comment text is kept. One Undo removes them.",
     )),
+)
+
+
+#: ``(key, schema)`` as registered: ``il_rewrite.<name>``, with the earlier ``ilRewrite.<name>`` as an alias.
+SETTINGS: Tuple[Tuple[str, dict], ...] = tuple(
+    (f"{GROUP}.{name}", dict(properties, aliases=[f"{LEGACY_GROUP}.{name}"])) for name, properties in _DEFINITIONS
 )
 
 
@@ -470,16 +486,21 @@ class SimplifyTask(BackgroundTaskThread):
         annotate = config.annotate if self.annotate is None else self.annotate
         level = self.level or config.level
         analyses, self.summary = self.analyse(config, engine)
+        notes = list(warnings)
         if annotate and analyses and not self.summary.cancelled:
             ledger = adapter.load_ledger(self.bv)
-            with self.bv.undoable_transaction():
-                for analysis in analyses:
-                    self.annotated += adapter.annotate_function(analysis.function, analysis.findings, ledger)
-            adapter.save_ledger(self.bv, ledger)
+            if ledger.read_only:
+                # A newer version of the plugin owns the comments: report only, and leave its ledger alone.
+                notes.append(f"comments not written: {adapter.NEWER_LEDGER_MESSAGE}")
+            else:
+                with self.bv.undoable_transaction():
+                    for analysis in analyses:
+                        self.annotated += adapter.annotate_function(analysis.function, analysis.findings, ledger)
+                adapter.save_ledger(self.bv, ledger)
         self.findings = [finding for analysis in analyses for finding in analysis.findings]
         starts = [adapter.function_start(analysis.function) for analysis in analyses]
         context = _context(
-            compiled, warnings, level, report_only=True,
+            compiled, notes, level, report_only=True,
             annotated=self.annotated if annotate and not self.summary.cancelled else None,
             annotate_requested=bool(annotate), workflow_rewrites=REWRITES.count(self.bv, starts),
         )
@@ -568,6 +589,29 @@ class TestRuleTask(BackgroundTaskThread):
             _report(self.bv, title, markdown, plaintext)
         except Exception:  # noqa: BLE001
             _log_exception("rule test")
+
+
+class CommandTask(BackgroundTaskThread):
+    """Runs one command's body off the UI thread; ``result`` is its return value (``None`` after a failure).
+
+    Compiling and verifying rules (Show Active Rules, Export Rules) and
+    removing comments at up to every ledger site can take far longer than a
+    UI-thread command may.  Prompts and message boxes called from the body are
+    dispatched to the UI thread by Binary Ninja.
+    """
+
+    def __init__(self, label: str, action: Callable[..., Any], *args: Any) -> None:
+        super().__init__(f"{TITLE}: {label}", True)
+        self.label = label
+        self.action = action
+        self.args = args
+        self.result: Any = None
+
+    def run(self) -> None:
+        try:
+            self.result = self.action(*self.args)
+        except Exception:  # noqa: BLE001 - a background task must never take the UI down
+            _log_exception(self.label)
 
 
 # ---------------------------------------------------------------------------
@@ -699,7 +743,18 @@ def cmd_verify_rules(bv: Any) -> VerifyTask:
     return task
 
 
-def cmd_show_rules(bv: Any) -> CompiledRules:
+def _start(label: str, action: Callable[..., Any], *args: Any) -> CommandTask:
+    task = CommandTask(label, action, *args)
+    task.start()
+    return task
+
+
+def cmd_show_rules(bv: Any) -> CommandTask:
+    """Show the active rules; ``result`` is the :class:`CompiledRules`."""
+    return _start("Show Active Rules", _show_rules, bv)
+
+
+def _show_rules(bv: Any) -> CompiledRules:
     config, warnings = read_config(bv)
     compiled = CACHE.get(config)
     title = f"{TITLE}: active rules"
@@ -763,7 +818,12 @@ def _path(value: Any) -> Optional[str]:
 _EXPORT_CHOICES = ("Rules from settings and the rules file", "All active rules, including bundled packs")
 
 
-def cmd_export_rules(bv: Any) -> Optional[str]:
+def cmd_export_rules(bv: Any) -> CommandTask:
+    """Export rules to a rules file; ``result`` is the path written, or ``None``."""
+    return _start("Export Rules", _export_rules, bv)
+
+
+def _export_rules(bv: Any) -> Optional[str]:
     config, _ = read_config(bv)
     compiled = CACHE.get(config)
     entries = compiled.rule_set.entries
@@ -789,7 +849,7 @@ def cmd_export_rules(bv: Any) -> Optional[str]:
     except IlRewriteError as exc:
         binaryninja.show_message_box(TITLE, str(exc), MessageBoxButtonSet.OKButtonSet, MessageBoxIcon.ErrorIcon)
         return None
-    _message(f"Exported {len(chosen)} rule(s) to {path}. Set 'Rules file' (ilRewrite.rulesFile) to this path to load "
+    _message(f"Exported {len(chosen)} rule(s) to {path}. Set 'Rules file' (il_rewrite.rulesFile) to this path to load "
              "them.")
     return path
 
@@ -814,10 +874,33 @@ def cmd_export_findings(bv: Any) -> Optional[str]:
     return path
 
 
-def cmd_clear_annotations(bv: Any) -> int:
+def cmd_clear_annotations(bv: Any) -> CommandTask:
+    """Remove the plugin's comments; ``result`` is the number of addresses changed."""
+    task = CommandTask("Remove IL Rewrite Comments", lambda: _clear_annotations(bv, task))
+    task.start()
+    return task
+
+
+def _clear_annotations(bv: Any, task: Any = None) -> int:
+    """Remove the comments in one undo group, polling ``task`` for cancellation once per function."""
+    stopped: List[bool] = []
+
+    def cancelled() -> bool:
+        if task is not None and task.cancelled:
+            stopped.append(True)
+            return True
+        return False
+
+    def progress(done: int, total: int) -> None:
+        if task is not None:
+            task.progress = f"{TITLE}: removing comments, function {done} of {total}"
+
     with bv.undoable_transaction():
-        removed = adapter.clear_annotations(bv)
-    if removed:
+        removed = adapter.clear_annotations(bv, cancelled, progress)
+    if stopped:
+        _message(f"Removing IL Rewrite comments was cancelled after {removed} address(es). The others are still "
+                 "recorded; run the command again to remove them.")
+    elif removed:
         _message(f"Removed IL Rewrite comments at {removed} address(es). Your own comment text was kept; "
                  "Undo restores them.")
     else:
@@ -940,10 +1023,17 @@ def _register_workflow() -> List[str]:
 
 
 def _register_settings() -> None:
+    """Register the ``il_rewrite`` group and its settings (safe to call more than once).
+
+    Each schema carries ``aliases`` with the setting's earlier ``ilRewrite.*`` key, so Binary Ninja
+    keeps applying values that were saved under the old names; nothing has to be copied by hand.
+    """
     settings = Settings()
     settings.register_group(GROUP, TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # Binary Ninja returns False, without raising, for a key that is already registered (a second copy of
+        # the plugin, or a reload): only a key that is still missing afterwards is a real failure.
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             binaryninja.log_warn(f"{TITLE}: could not register setting {key}")
 
 

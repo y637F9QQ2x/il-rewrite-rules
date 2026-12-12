@@ -3,10 +3,11 @@
 User-defined simplification rules for Binary Ninja's Medium Level IL (MLIL).
 
 You write rules such as `(?x ^ ?y) + 2*(?x & ?y) => ?x + ?y` in a small text
-language. The plugin checks each rule for equivalence, finds the MLIL (or
-HLIL) expressions it matches, and either reports them (with optional
-comments) or, if you turn on the rewrite activity, rewrites the MLIL before
-High Level IL is generated, so the decompiler shows the simplified code.
+language. The plugin checks your rules for equivalence (unless you turn that
+off), finds the MLIL (or HLIL) expressions they match, and either reports them
+(with optional comments) or, if you turn on the rewrite activity, rewrites the
+MLIL before High Level IL is generated, so the decompiler shows the simplified
+code.
 
 ## Quick start
 
@@ -16,8 +17,8 @@ High Level IL is generated, so the decompiler shows the simplified code.
    function and reanalyzes it; its MLIL and HLIL then show the simplified
    expressions. **Show IL Rewrites Applied to Current Function** lists what
    was replaced, and **Restore Original IL of Current Function** undoes it.
-3. Add your own rules in Settings (`ilRewrite.userRules`) or in a rules file
-   (`ilRewrite.rulesFile`), then run **Reanalyze with Current Rules**.
+3. Add your own rules in Settings (`il_rewrite.userRules`) or in a rules file
+   (`il_rewrite.rulesFile`), then run **Reanalyze with Current Rules**.
 
 ## Commands
 
@@ -25,7 +26,7 @@ All commands are under **Plugins > IL Rewrite Rules**.
 
 | Command | What it does |
 | --- | --- |
-| Find Simplifications in Current Function | Runs the active rules over the function's MLIL (or HLIL, see `ilRewrite.analysisLevel`) and shows a report of every expression that would change. With `ilRewrite.annotate` on, writes a comment at each one. The IL is not changed. |
+| Find Simplifications in Current Function | Runs the active rules over the function's MLIL (or HLIL, see `il_rewrite.analysisLevel`) and shows a report of every expression that would change. With `il_rewrite.annotate` on, writes a comment at each one. The IL is not changed. |
 | Find Simplifications in Current Function (HLIL) | The same on the function's HLIL, the decompiler output. |
 | Find Simplifications in All Functions | The same for every function, in a cancellable background task. |
 | Rewrite IL of Current Function | Enables the MLIL rewrite activity for this function only and reanalyzes it. |
@@ -38,15 +39,20 @@ All commands are under **Plugins > IL Rewrite Rules**.
 | Test a Rule on Current Function... | The same, limited to the current function. |
 | Export Rules... | Writes your rules (from settings and the rules file) to a rules file, or, if you choose, every active rule including the bundled packs. |
 | Export Last Findings... | Saves the findings of the last Find or Test report as CSV, or as JSON when the file name ends in `.json`. The `forwarded` column is `true` for findings that look through single-use temporaries: their `before` expression has those temporaries substituted and does not occur in the IL as written. |
-| Remove IL Rewrite Comments | Removes the comment lines this plugin wrote (they start with `[il-rewrite]`). Your own comment text is kept. |
+| Remove IL Rewrite Comments | Removes the comment lines this plugin wrote (they start with `[il-rewrite]`). Your own comment text is kept. It runs in a cancellable background task; comments it did not reach stay recorded, so running it again removes them. |
 
 The Find commands never change the IL. Their report says so at the top, says
 how many rules are active, lists rejected rules and settings problems, and
 links every address and function name: click one to navigate to it. Comments
 are written in one undoable transaction, and the report says how many were
 written. A later run replaces the old lines, and the addresses are kept in
-the view metadata (`il_rewrite.annotations`) so that Remove IL Rewrite
-Comments can find them again. A cancelled run writes no comments.
+the view metadata (`il_rewrite.state`) so that Remove IL Rewrite Comments can
+find them again. Addresses that earlier releases kept under
+`il_rewrite.annotations` are still read, and are moved to `il_rewrite.state`
+the next time the list is saved. A cancelled run writes no comments. If that
+metadata was written by a newer version of the plugin, it is left alone: the
+Find commands report without writing comments, Remove IL Rewrite Comments
+changes nothing, and the log says to update the plugin.
 
 If the rewrite activity already ran on a function, the Find commands analyse
 the rewritten MLIL, and their report says how many expressions the activity
@@ -84,7 +90,7 @@ rules, run **Reanalyze with Current Rules** (or reanalyze the function).
 
 Compiled code spreads an expression over several statements:
 `rax = a & b; rdi = a ^ b; return rdi + rax*2`. With
-`ilRewrite.forwardTemporaries` on (the default), each expression is also
+`il_rewrite.forwardTemporaries` on (the default), each expression is also
 matched with the single-use temporaries it reads substituted in (through MLIL
 SSA: a variable with one plain definition and one use, whose definition calls
 nothing and reads memory in the same state as the use). Such a result is
@@ -145,7 +151,7 @@ pattern bound. They follow C precedence like the rest of the language, so
 write `(?a ^ ?b) == 0`, not `?a ^ ?b == 0` (which is `?a ^ (?b == 0)`; Show
 Active Rules prints the parentheses it actually uses). Constant parts of a replacement (`?a + ?b`, `log2(?c)`,
 `W - 1`) are always evaluated when the rule fires, whatever
-`ilRewrite.foldConstants` says.
+`il_rewrite.foldConstants` says.
 
 The double-precision, carry, bit-test, field and split forms are written with
 the same expansion the plugin uses for the MLIL operations of those names:
@@ -201,7 +207,7 @@ statically, and every rewrite with a shrinking rule decreases the pair (node
 count, unary-operation count) of the expression. All bundled rules are
 shrinking. Rules that are not shrinking are allowed, but each may
 fire at most 32 times per expression. The engine also stops after
-`ilRewrite.maxIterations` rounds and 10,000 rewrites per expression, so it
+`il_rewrite.maxIterations` rounds and 10,000 rewrites per expression, so it
 halts for any rule set. A rule that swaps `?x + ?y => ?y + ?x` is a test case
 for this.
 
@@ -284,12 +290,12 @@ modulo the width), so a rule must hold whatever the architecture does:
   this way. For rules with loads, calls, phis or opaque values the model's
   values cannot be replayed like that, so their counterexamples are ignored. A query that times out (1 second
   per width combination and shift convention, 8 seconds in all per rule and
-  session) leaves the sampled verdict. `ilRewrite.smtProof` turns this off;
+  session) leaves the sampled verdict. `il_rewrite.smtProof` turns this off;
   without z3 it has no effect.
 * A failing rule is reported with a counterexample, including the operand
   widths that broke it.
 
-With `ilRewrite.verifyUserRules` on (the default), user rules and file rules
+With `il_rewrite.verifyUserRules` on (the default), user rules and file rules
 are checked when they load, at their `@` widths or at 8, 16, 32 and 64 bits,
 and the soundness guard checks any other use before it happens. Rules that
 fail are not used; they are listed by Show Active Rules, in the Find reports
@@ -314,26 +320,33 @@ soundness guard checks a bundled rule like any other.
 
 ## Settings
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `ilRewrite.packs` | `opaque_predicates`, `mba_identities` | Bundled packs to use |
-| `ilRewrite.userRules` | (empty) | Extra rules, one per entry |
-| `ilRewrite.rulesFile` | (empty) | Path of a rules file (with a file picker; read again when its size or modification time changes) |
-| `ilRewrite.verifyUserRules` | on | Reject user/file rules that fail the equivalence check, and check other widths before use |
-| `ilRewrite.smtProof` | on | Also prove checks with z3 when the `z3-solver` package is installed (see above) |
-| `ilRewrite.verifySamples` | 2000 | Samples per width and operand-width combination for that check (100 to 100000) |
-| `ilRewrite.maxIterations` | 100 | Rewriting rounds per expression |
-| `ilRewrite.foldConstants` | on | Evaluate operations whose operands are all constants, for example `0 + 5` after a rule fired |
-| `ilRewrite.volatileLoads` | off | Never treat two memory reads as equal (for memory-mapped I/O) |
-| `ilRewrite.forwardTemporaries` | on | Also match expressions together with the single-use temporaries they read |
-| `ilRewrite.analysisLevel` | `mlil` | IL the Find commands examine (`mlil` or `hlil`) |
-| `ilRewrite.annotate` | on | Write comments when a Find command runs |
+| Key | Title | Default | Meaning |
+| --- | --- | --- | --- |
+| `il_rewrite.packs` | Rule packs | `opaque_predicates`, `mba_identities` | Bundled packs to use |
+| `il_rewrite.userRules` | User rules | (empty) | Extra rules, one per entry |
+| `il_rewrite.rulesFile` | Rules file | (empty) | Path of a rules file (with a file picker; read again when its size or modification time changes) |
+| `il_rewrite.verifyUserRules` | Verify user rules | on | Reject user/file rules that fail the equivalence check, and check other widths before use |
+| `il_rewrite.smtProof` | Prove rules with z3 | on | Also prove checks with z3 when the `z3-solver` package is installed (see above) |
+| `il_rewrite.verifySamples` | Verification samples | 2000 | Samples per width and operand-width combination for that check (100 to 100000) |
+| `il_rewrite.maxIterations` | Maximum rounds | 100 | Rewriting rounds per expression |
+| `il_rewrite.foldConstants` | Fold constants | on | Evaluate operations whose operands are all constants, for example `0 + 5` after a rule fired |
+| `il_rewrite.volatileLoads` | Treat loads as volatile | off | Never treat two memory reads as equal (for memory-mapped I/O); in HLIL this includes field and array reads |
+| `il_rewrite.forwardTemporaries` | Look through temporaries | on | Also match expressions together with the single-use temporaries they read |
+| `il_rewrite.analysisLevel` | Find commands analyse | `mlil` | IL the Find commands examine (`mlil` or `hlil`) |
+| `il_rewrite.annotate` | Annotate findings | on | Write comments when a Find command runs |
 
-All settings except `ilRewrite.rulesFile` can also be set per binary
-(resource scope). The workflow activity reads them for the view being
-analysed.
+All settings except `il_rewrite.rulesFile` and `il_rewrite.verifyUserRules` can
+also be set per binary (resource scope); user rules stored in a database are
+always checked unless you turn verification off in your user settings. The
+workflow activity reads the settings for the view being analysed.
 
-## Limits
+Earlier releases named these keys `ilRewrite.*` (for example
+`ilRewrite.userRules`). Each setting lists its old key as an alias, Binary
+Ninja's mechanism for renamed settings, so values saved under the old names,
+in your settings or in a database, keep applying; nothing has to be changed by
+hand.
+
+## Limitations
 
 * MLIL operations outside the supported set become opaque leaves. Examples are
   floating point, intrinsics, `undefined` and address-of. A wildcard can match
@@ -344,13 +357,19 @@ analysed.
   sizes are consistent. Otherwise they are opaque too.
 * HLIL is analysed for reports only; the rewrite activity works on MLIL (and
   so changes the HLIL generated from it).
+* In HLIL, a call or assignment nested inside an expression never compares
+  equal to another one, so `rand() - rand()` is not reported as 0. Its
+  operands are analysed on their own, and a call that is a whole expression
+  is still matched by call rules. (In MLIL, calls and assignments are always
+  statements.)
 * Expressions deeper than 128 levels, or larger than 4096 nodes, are split.
   The part below the cut is analysed on its own, so a pattern that spans the
   cut is not found.
 * Two distinct variables with the same display name are kept apart (`x`,
   `x~2`), also inside opaque leaves. Two reads of the same variable inside
   one expression are treated as equal. So are two loads from the same
-  address, unless `ilRewrite.volatileLoads` is on.
+  address, unless `il_rewrite.volatileLoads` is on (in HLIL, struct field,
+  pointer field and array reads count as loads).
 * The rewrite log of **Show IL Rewrites Applied to Current Function** is kept
   in memory for the session; after a restart it fills again as functions are
   analysed.
@@ -365,29 +384,99 @@ analysed.
   depend on are checked against its Python sources. The suite does not drive
   a live Binary Ninja core.
 
+## Prior art
+
+IL Rewrite Rules owes its approach to earlier work. The projects below
+developed and published rule-based, algebraic and solver-based simplification
+of obfuscated expressions, most of them in far greater depth than this plugin,
+and sincere thanks go to their authors for sharing their tools and research.
+IL Rewrite Rules is a modest, independent helper with a narrower scope: it
+applies rules that you write, plus a few bundled textbook identities, to
+Binary Ninja's MLIL and HLIL, and can optionally rewrite MLIL during analysis.
+It is not meant to replace any of these projects.
+
+* [D-810](https://gitlab.com/eshard/d810) by eShard (AGPL-3.0): an IDA Pro
+  plugin that deobfuscates Hex-Rays microcode during decompilation with
+  pattern rules, including mixed boolean-arithmetic rules. Its fork
+  [d810-ng](https://github.com/w00tzenheimer/d810-ng) by w00tzenheimer is
+  also AGPL-3.0.
+* [herast](https://github.com/Mizari/herast) by Mizari (no license file in the
+  repository): an IDAPython framework that matches patterns in the Hex-Rays
+  decompiler's AST and processes the matches with schemes. It is a rewrite of
+  [HRAST](https://github.com/sibears/HRAST) by sibears (MIT).
+* [gooMBA](https://github.com/HexRaysSA/goomba) by Hex-Rays (no license file in
+  the repository; included with IDA Pro since version 8.3): a Hex-Rays
+  decompiler plugin that simplifies mixed boolean-arithmetic expressions with
+  heuristics, algorithms and z3 verification.
+* [SSPAM](https://github.com/quarkslab/sspam) and
+  [Arybo](https://github.com/quarkslab/arybo) by Quarkslab (BSD-3-Clause):
+  simplification of mixed boolean-arithmetic expressions by pattern matching,
+  and their manipulation and canonicalisation.
+* [SiMBA](https://github.com/DenuvoSoftwareSolutions/SiMBA) and
+  [GAMBA](https://github.com/DenuvoSoftwareSolutions/GAMBA) by Benjamin
+  Reichenwallner and Peter Meerwald-Stadler of Denuvo (GPL-3.0): algebraic
+  simplifiers for linear and general mixed boolean-arithmetic expressions.
+* [msynth](https://github.com/mrphrazer/msynth) by Tim Blazytko and Moritz
+  Schloegel (GPL-2.0): simplification of mixed boolean-arithmetic expressions
+  with precomputed lookup tables and program synthesis.
+  [obfuscation_analysis](https://github.com/mrphrazer/obfuscation_analysis) by
+  Tim Blazytko and Nicolò Altamura (GPL-2.0), a Binary Ninja plugin, uses
+  msynth to add the simplified form of a selected HLIL expression as a comment.
+* [MBASED](https://github.com/bliutech/mbased) by Nitin Krishnaswamy, Sanjana
+  Mandadi, Micah Nelson and Timothy Slater (MIT): a Binary Ninja plugin that
+  simplifies mixed boolean-arithmetic expressions in MLIL and prints the
+  results to the log.
+
+Mixed boolean-arithmetic transforms were introduced by Yongxin Zhou, Alec
+Main, Yuan X. Gu and Harold Johnson in "Information Hiding in Software with
+Mixed Boolean-Arithmetic Transforms" (WISA 2007), and identities such as
+`x + y == (x ^ y) + 2*(x & y)` are collected in Henry S. Warren, Jr.'s
+*Hacker's Delight*.
+
+No code from these projects is used; this implementation follows the public
+Binary Ninja Python API documentation. No rule sets from them are used either:
+the bundled rules are standard algebraic and mixed boolean-arithmetic
+identities, written in this plugin's own rule language and checked by its test
+suite. IL Rewrite Rules is not affiliated with or endorsed by any of these
+projects, their authors or their organisations.
+
 ## Development
 
 The plugin targets Python 3.10 to 3.13. `il_rewrite/core` is pure standard
 library: the expression model, DSL lexer, parser and printer, matcher,
 rewriter, canonical forms, evaluator, equivalence checker, soundness guard,
-rule packs, rule files, annotations and reports. Only
+rule packs, rule-file parsing, annotations and reports. The core does no
+file I/O: `il_rewrite/fileio.py` reads and writes rules files. Only
 `il_rewrite/bn_adapter.py` and `il_rewrite/plugin.py` import `binaryninja`.
 The optional z3 back end, `il_rewrite/smt.py`, sits outside the core and
 imports `z3` only when it is first used; its tests are skipped when z3 is
 not installed.
 
+Run what CI runs (Python 3.10 to 3.13):
+
 ```
-python -m pytest tests/ -v
-python -m pytest tests/ --cov=il_rewrite --cov-branch   # core coverage must stay at or above 90%
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
+
+`python -m coverage report` fails when the line and branch coverage of
+`il_rewrite/core` drops below 90% (`fail_under` in `pyproject.toml`).
+
+Optional parts of the suite:
+
+| Variable or package | Effect |
+| --- | --- |
+| `BN_INSTALL_DIR` | Points `tests/test_api_conformance.py` at a Binary Ninja installation (the directory that contains `python/binaryninja`). The usual install locations are also tried; without an installation the module is skipped. |
+| `z3-solver` (`pip install z3-solver`) | Runs `tests/test_smt.py`, the z3 back end's tests; they are skipped without it. |
 
 The suite covers the following:
 
 * known-answer vectors and an independent reference for every operation;
 * a lossless print/parse round trip for random expressions, patterns, rules
   and rules files;
-* seeded fuzzing of every parser and of the matcher, engine and checker
-  (2000 or more iterations each);
+* seeded fuzzing of every parser, the matcher and the engine (2000 or more
+  iterations each) and of the equivalence checker (400 random rules);
 * a soundness check that the full bundled rule set never changes the value of
   randomly generated, width-consistent expressions;
 * the checker's verdicts on rules that are wrong only at some operand width;
@@ -396,4 +485,14 @@ The suite covers the following:
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+`.github/workflows/release.yml` is an unmodified copy of the release workflow
+from Vector 35's [sample_plugin](https://github.com/Vector35/sample_plugin),
+and the test stand-in `tests/fake_binaryninja` repeats names and values of
+Binary Ninja's public Python API
+([binaryninja-api](https://github.com/Vector35/binaryninja-api)); both are
+MIT-licensed by Vector 35 Inc., and their notices are in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The optional z3 solver
+([Z3Prover/z3](https://github.com/Z3Prover/z3), MIT License, Microsoft
+Corporation) is not bundled; you install it yourself if you want SMT proofs.
+
+MIT, see [LICENSE](LICENSE).

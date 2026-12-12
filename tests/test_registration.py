@@ -12,6 +12,8 @@ import os
 import sys
 import uuid
 
+import pytest
+
 import binaryninja as bn
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -104,3 +106,27 @@ def test_entry_point_swallows_import_error_without_binary_ninja(monkeypatch):
         assert bn.PluginCommand.registered == []
     finally:
         _unload(name)
+
+
+def test_import_errors_inside_the_plugin_are_not_hidden(monkeypatch):
+    """A broken module of the plugin must reach Binary Ninja's log, not silently drop every command."""
+    name = "bnplugin_" + uuid.uuid4().hex[:12]
+    monkeypatch.setitem(sys.modules, f"{name}.{PACKAGE_DIR}.core.report", None)  # its import now fails
+    try:
+        with pytest.raises(ImportError, match="core.report"):
+            _load_entry(name)
+        assert bn.PluginCommand.registered == []
+    finally:
+        _unload(name)
+
+
+def test_entry_point_is_silent_when_imported_as_a_plain_module():
+    """A tool that imports the file on its own (no parent package) gets no error and no registrations."""
+    name = "entry_" + uuid.uuid4().hex[:12]
+    # submodule_search_locations=None: a top-level module, not a package (the relative import has no parent)
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, "__init__.py"),
+                                                  submodule_search_locations=None)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert not module.__package__ and not hasattr(module, "_r")
+    assert bn.PluginCommand.registered == []

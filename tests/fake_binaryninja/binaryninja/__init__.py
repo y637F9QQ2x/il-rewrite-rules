@@ -2,7 +2,12 @@
 
 Only the names IL Rewrite Rules touches exist here.  Signatures and enum
 values follow the Binary Ninja Python API (``tests/test_api_conformance.py``
-checks them against a local installation when one is available).  State that
+checks them against a local installation when one is available).  The names,
+enumeration values, signatures and operand descriptions repeated here are
+those of Binary Ninja's public API (Vector35/binaryninja-api, MIT License,
+"Copyright (c) 2015-2026 Vector 35 Inc"; see THIRD-PARTY-NOTICES.md), so that
+the plugin sees the same interface; the rest is a simplified stand-in written
+for these tests.  State that
 tests inspect (registered commands, log lines, reports, prompts, workflow
 registrations) is recorded on module-level lists/classes; call
 :func:`_reset` between tests.
@@ -53,7 +58,7 @@ def log_error(text: Any, logger: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------
-# enums (values copied from binaryninja/enums.py)
+# enums (names and values of Binary Ninja's public API, binaryninja/enums.py; MIT, Vector 35 Inc.)
 # ---------------------------------------------------------------------------
 
 
@@ -465,6 +470,9 @@ class Settings:
         return True
 
     def register_setting(self, key: str, properties: str) -> bool:
+        if key in Settings.schema:
+            # Binary Ninja 6.0 refuses a key that is already registered: False, no exception.
+            return False
         try:
             props = json.loads(properties)
         except ValueError:
@@ -508,16 +516,37 @@ class Settings:
                 return f"bad ignore scope {scope}"
         if props.get("hidden") and "ignore" not in props:
             return "hidden requires ignore"
+        aliases = props.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) and "." in alias for alias in aliases):
+            return "aliases must be an array of setting keys"
+        if any(alias in Settings.schema for alias in aliases):
+            return "an alias is a registered key"
         return None
 
     def contains(self, key: str) -> bool:
         return key in Settings.schema
 
+    @staticmethod
+    def _names(key: str) -> List[str]:
+        """``key`` followed by its deprecated keys (the schema's ``aliases``).
+
+        Like the core, a value saved under a deprecated key (in ``values`` or
+        ``resource_values``, which stand for settings.json and the database)
+        still applies to the setting that lists it, unless the setting's own
+        key has a value in the same scope.
+        """
+        aliases = Settings.schema.get(key, {}).get("aliases", [])
+        return [key] + [alias for alias in aliases if isinstance(alias, str) and alias != key]
+
     def _get(self, key: str, resource: Any = None) -> Any:
-        if resource is not None and (id(resource), key) in Settings.resource_values:
-            return copy.deepcopy(Settings.resource_values[(id(resource), key)])
-        if key in Settings.values:
-            return copy.deepcopy(Settings.values[key])
+        names = self._names(key)
+        if resource is not None:
+            for name in names:
+                if (id(resource), name) in Settings.resource_values:
+                    return copy.deepcopy(Settings.resource_values[(id(resource), name)])
+        for name in names:
+            if name in Settings.values:
+                return copy.deepcopy(Settings.values[name])
         if key in Settings.schema:
             return copy.deepcopy(Settings.schema[key].get("default"))
         return None
@@ -1845,6 +1874,8 @@ _HLAYOUT: Dict[HighLevelILOperation, Tuple[Tuple[str, str], ...]] = {
     HLIL.HLIL_CALL: (("dest", "expr"), ("params", "exprs")),
     HLIL.HLIL_SPLIT: (("high", "expr"), ("low", "expr")),
     HLIL.HLIL_STRUCT_FIELD: (("src", "expr"), ("offset", "int"), ("member_index", "int")),
+    HLIL.HLIL_DEREF_FIELD: (("src", "expr"), ("offset", "int"), ("member_index", "int")),
+    HLIL.HLIL_ARRAY_INDEX: (("src", "expr"), ("index", "expr")),
     HLIL.HLIL_UNDEF: (),
     HLIL.HLIL_FADD: (("left", "expr"), ("right", "expr")),
 }
@@ -1917,6 +1948,10 @@ class HighLevelILInstruction:
             return f"*({self.src})"
         if op == HLIL.HLIL_STRUCT_FIELD:
             return f"{self.src}.field_{self.offset:x}"
+        if op == HLIL.HLIL_DEREF_FIELD:
+            return f"{self.src}->field_{self.offset:x}"
+        if op == HLIL.HLIL_ARRAY_INDEX:
+            return f"{self.src}[{self.index}]"
         if op == HLIL.HLIL_UNDEF:
             return "undefined"
         return op.name.lower()

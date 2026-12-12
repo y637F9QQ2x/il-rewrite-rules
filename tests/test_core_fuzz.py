@@ -200,7 +200,10 @@ def test_engine_never_fails():
     engine = RewriteEngine(rules, max_fires=4, max_steps=200, fold_constants=True)
     for _ in range(ITERATIONS):
         width = rng.choice((8, 32))
-        expr = typed_expr(rng, rng.randrange(1, 5), width) if rng.random() < 0.5 else random_expr(rng, rng.randrange(1, 5))
+        if rng.random() < 0.5:
+            expr = typed_expr(rng, rng.randrange(1, 5), width)
+        else:
+            expr = random_expr(rng, rng.randrange(1, 5), negative_shifts=True)
         result = engine.simplify(expr, max_iterations=rng.choice((1, 10, 100)))
         assert isinstance(result.expr, Expr)
         assert result.reason in ("fixpoint", "max_fires", "max_steps", "max_iterations")

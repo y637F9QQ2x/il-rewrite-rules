@@ -184,6 +184,13 @@ class TestApply:
         assert fold_constant(UnaryOp(Op.NOT, Const(1))) is None
         assert fold_constant(Var("a")) is None
 
+    @pytest.mark.parametrize("op", [Op.LSL, Op.LSR, Op.ASR])
+    def test_negative_shift_amounts_are_not_folded(self, op):
+        """A width-0 constant keeps its sign: a negative shift amount is out of range and is left alone."""
+        expr = BinOp(op, Const(1, 32), Const(-1, 0), 32)
+        assert fold_constant(expr) is None
+        assert RewriteEngine([], fold_constants=True).simplify(expr).expr == expr
+
 
 class TestEngine:
     def test_spec_api(self):

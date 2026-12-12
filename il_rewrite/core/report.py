@@ -171,7 +171,7 @@ def _context_lines(summary: AnalysisSummary, context: ReportContext) -> List[Tup
     elif context.annotate_requested and summary.cancelled:
         lines.append(("no comments were written because the run was cancelled", []))
     elif context.report_only and not context.annotate_requested:
-        lines.append(("comments not written (ilRewrite.annotate is off)", []))
+        lines.append(("comments not written (il_rewrite.annotate is off)", []))
     return lines
 
 
@@ -353,19 +353,48 @@ def render_test(
     return render_findings(title, findings, summary, MAX_REPORT_ROWS, merged)
 
 
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_text(value: str) -> str:
+    """``value`` with a leading ``'`` when a spreadsheet would read it as a formula."""
+    return "'" + value if value.startswith(_FORMULA_START) else value
+
+
+class _RowWriter:
+    """``csv.writer`` that quotes every field of a row holding a carriage return or line feed.
+
+    With ``lineterminator="\\n"``, Python 3.10's minimal quoting does not quote
+    a field holding a bare ``\\r`` (3.11 and later do), so such a row would
+    split when read back.  Quoting those rows in full gives the same, valid
+    CSV on every version.
+    """
+
+    def __init__(self, stream: io.StringIO) -> None:
+        self._minimal = csv.writer(stream, lineterminator="\n")
+        self._quoted = csv.writer(stream, lineterminator="\n", quoting=csv.QUOTE_ALL)
+
+    def writerow(self, row: Sequence[object]) -> None:
+        breaks = any("\r" in text or "\n" in text for text in map(str, row))
+        (self._quoted if breaks else self._minimal).writerow(row)
+
+
 def findings_csv(findings: Iterable[Finding]) -> str:
     """CSV text (header row first) with one line per finding.
 
     ``forwarded`` is ``true`` when single-use temporaries were substituted
     into ``before``: that expression then does not occur in the IL as such.
+    A function name (it comes from the binary's symbols) that a spreadsheet
+    would evaluate as a formula is written with a leading ``'``; the
+    expression columns are written as they are (``-x`` is an expression).
     """
     buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\n")
+    writer = _RowWriter(buffer)
     writer.writerow(["function", "function_start", "address", "before", "after", "rules", "nodes_before", "nodes_after",
                      "forwarded"])
     for item in findings:
-        writer.writerow([item.function, f"{item.function_start:#x}", f"{item.address:#x}", item.before, item.after,
-                         " ".join(item.rules), item.nodes_before, item.nodes_after,
+        writer.writerow([_csv_text(item.function), f"{item.function_start:#x}", f"{item.address:#x}", item.before,
+                         item.after, " ".join(item.rules), item.nodes_before, item.nodes_after,
                          "true" if item.forwarded else "false"])
     return buffer.getvalue()
 

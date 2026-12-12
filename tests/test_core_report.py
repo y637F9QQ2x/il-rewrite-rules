@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import csv
+import io
+
 from il_rewrite.core.equivalence import EquivalenceResult, verify_rule_widths
 from il_rewrite.core.report import (
     AnalysisSummary,
     Finding,
+    findings_csv,
     group_by_address,
     md_code,
     md_text,
@@ -82,3 +86,29 @@ def test_group_by_address():
     grouped = group_by_address(items)
     assert list(grouped) == [(0x1000, 0x10), (0x1000, 0x20)]
     assert [f.after for f in grouped[(0x1000, 0x10)]] == ["0", "1"]
+
+
+def _csv_rows(text):
+    return list(csv.reader(io.StringIO(text, newline="")))
+
+
+def test_csv_quotes_a_bare_carriage_return_on_every_python_version():
+    """Python 3.10 leaves a field with a bare CR unquoted under minimal quoting; the row must still read back."""
+    text = findings_csv([Finding("a\rb", 0x1000, 0x1004, "-x", "x", ("r",))])
+    rows = _csv_rows(text)
+    assert len(rows) == 2
+    assert rows[1][0] == "a\rb" and rows[1][3] == "-x" and rows[1][4] == "x"
+    assert rows[0][0] == "function"
+
+
+def test_csv_neutralises_formulas_in_function_names_only():
+    text = findings_csv([Finding('=HYPERLINK("http://x")', 0x1000, 0x1004, "-x", "+y", ("r",)),
+                         Finding("sub_1000", 0x1000, 0x1008, "@p", "x", ())])
+    rows = _csv_rows(text)
+    assert len(rows) == 3
+    assert rows[1][0].startswith("'=") and rows[1][0] == "'" + '=HYPERLINK("http://x")'
+    assert rows[1][3] == "-x" and rows[1][4] == "+y"  # expression text is kept as it is
+    assert rows[2][0] == "sub_1000" and rows[2][3] == "@p"
+    for name in ("+a", "-a", "@a", "\ta"):
+        assert _csv_rows(findings_csv([Finding(name, 0, 0, "a", "b", ())]))[1][0] == "'" + name
+    assert "\r" not in findings_csv([finding()]) and findings_csv([finding()]).count("\n") == 2

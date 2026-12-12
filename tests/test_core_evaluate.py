@@ -107,6 +107,14 @@ def test_unary_known_answers(op, value, width, operand_width, expected):
     assert evaluate(node, {}, 64) == expected
 
 
+def test_negative_shift_amounts_shift_everything_out():
+    """A width-0 constant can hold a negative amount; read as unsigned it is out of range (no ValueError)."""
+    assert binary_value(Op.LSL, 1, -1, 32) == 0
+    assert binary_value(Op.LSR, 0x80000000, -1, 32) == 0
+    assert binary_value(Op.ASR, 0x80000000, -1, 32) == 0xFFFFFFFF
+    assert binary_value(Op.ASR, 0x40000000, -5, 32) == 0
+
+
 def test_invalid_operations():
     with pytest.raises(EvalError):
         binary_value(Op.NOT, 1, 2, 8)

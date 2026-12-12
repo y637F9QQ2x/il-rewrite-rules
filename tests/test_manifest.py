@@ -97,12 +97,19 @@ def test_descriptions(manifest):
         assert phrase in long, phrase
     names = {name.split("\\", 1)[1].rstrip(".") for _, name, _, _, _ in plugin.COMMANDS}
     assert "Find Simplifications in Current Function" in names and "Verify Active Rules" in names
+    # every command, with its menu path, and the structure the newest plugins use
+    for _, name, _, _, _ in plugin.COMMANDS:
+        command = name.split("\\", 1)[1]
+        assert f"Plugins > IL Rewrite Rules > {command}" in long, command
+    assert "## Features" in long and "## Usage" in long
+    # verification of user rules depends on a setting; the text must not claim every rule is always checked
+    assert "checks every rule" not in long and "il_rewrite.verifyUserRules" in long
 
 
 def test_version(manifest):
     from il_rewrite import __version__
 
-    assert manifest["version"] == "1.0.0" == __version__
+    assert manifest["version"] == "1.0.1" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 
@@ -125,8 +132,18 @@ def test_repository_files():
 
 
 def test_entry_point():
+    """Only a missing Binary Ninja (or a plain import by a tool) is silent; other import errors reach the log."""
     assert _read("__init__.py") == (
-        "try:\n    from .il_rewrite.plugin import register as _r\n    _r()\nexcept ImportError:\n    pass\n"
+        "try:\n"
+        "    from .il_rewrite.plugin import register as _r\n"
+        "\n"
+        "    _r()\n"
+        "except ImportError as _exc:\n"
+        "    # Nothing to register without Binary Ninja, or when a tool (pytest, a linter) imports\n"
+        "    # this file on its own.  Any other import failure inside the plugin package is a real\n"
+        "    # error: let it reach Binary Ninja's log instead of silently hiding the plugin.\n"
+        "    if __package__ and (_exc.name or \"\").partition(\".\")[0] != \"binaryninja\":\n"
+        "        raise\n"
     )
 
 
@@ -148,6 +165,55 @@ def test_readme_mentions_the_commands_and_settings():
     readme = _read("README.md")
     for _, name, _, _, _ in plugin.COMMANDS:
         assert name.split("\\", 1)[1] in readme, name
-    for key, _ in plugin.SETTINGS:
+    for key, properties in plugin.SETTINGS:
         assert key in readme, key
+        assert f"| `{key}` | {properties['title']} |" in readme, key
     assert plugin.ACTIVITY_NAME in readme
+    # the opt-in variables of the Development section
+    assert "BN_INSTALL_DIR" in readme and "z3-solver" in readme
+    assert 'python -m pip install pytest "coverage[toml]"' in readme
+    assert "python -m coverage run -m pytest tests/ -v" in readme and "python -m coverage report" in readme
+
+
+def test_readme_credits_the_prior_art():
+    readme = _read("README.md")
+    prior = readme.index("## Prior art")
+    assert readme.index("## Limitations") < prior < readme.index("## Development")
+    section = readme[prior:readme.index("## Development")]
+    flat = " ".join(section.split())
+    for credit in ("D-810", "gitlab.com/eshard/d810", "eShard", "d810-ng", "herast", "github.com/Mizari/herast",
+                   "HRAST", "github.com/sibears/HRAST", "gooMBA", "github.com/HexRaysSA/goomba", "Hex-Rays", "SSPAM",
+                   "github.com/quarkslab/sspam", "Arybo", "github.com/quarkslab/arybo", "Quarkslab", "SiMBA",
+                   "github.com/DenuvoSoftwareSolutions/SiMBA", "GAMBA", "github.com/DenuvoSoftwareSolutions/GAMBA",
+                   "Benjamin Reichenwallner", "Peter Meerwald-Stadler", "msynth", "github.com/mrphrazer/msynth",
+                   "Tim Blazytko", "Moritz Schloegel", "obfuscation_analysis", "Nicolò Altamura", "MBASED",
+                   "github.com/bliutech/mbased", "Yongxin Zhou", "Hacker's Delight"):
+        assert credit in flat, credit
+    # each project's license, as published
+    for license_name in ("AGPL-3.0", "BSD-3-Clause", "GPL-3.0", "GPL-2.0", "MIT", "no license file"):
+        assert license_name in flat, license_name
+    assert ("No code from these projects is used; this implementation follows the public Binary Ninja Python API "
+            "documentation.") in flat
+    assert "No rule sets from them are used either" in flat
+    assert "not affiliated with or endorsed by" in flat
+    # credit, not comparison: no claims of being first, only, best, better or faster
+    for claim in ("first ", "only plugin", "the only", "best", "better", "faster", "superior", "unlike",
+                  "outperform"):
+        assert claim not in flat.lower(), claim
+
+
+def test_readme_license_section_and_third_party_notices():
+    readme = _read("README.md")
+    section = readme[readme.index("## License"):]
+    assert readme.endswith("\n\nMIT, see [LICENSE](LICENSE).\n")
+    for notice in ("[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)", "sample_plugin", "binaryninja-api",
+                   "Vector 35", "Z3Prover/z3"):
+        assert notice in section, notice
+    notices = _read("THIRD-PARTY-NOTICES.md")
+    assert "\r" not in notices
+    for part in ("## Vector35/sample_plugin", "`.github/workflows/release.yml`", "## Vector35/binaryninja-api",
+                 "`tests/fake_binaryninja/binaryninja/__init__.py`", "Copyright (c) 2015-2026 Vector 35 Inc"):
+        assert part in notices, part
+    # both upstream license texts are reproduced in full
+    assert notices.count("Permission is hereby granted, free of charge") == 2
+    assert notices.count("THE SOFTWARE IS PROVIDED \"AS IS\"") == 2

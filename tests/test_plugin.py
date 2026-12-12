@@ -29,24 +29,43 @@ def report_texts(bv):
 class TestSettings:
     def test_schema_is_valid(self, plugin_env):
         assert bn.Settings.rejected == []
-        assert bn.Settings.groups == {"ilRewrite": "IL Rewrite Rules"}
+        assert bn.Settings.groups == {"il_rewrite": "IL Rewrite Rules"}
         assert set(bn.Settings.schema) == {key for key, _ in plugin_env.SETTINGS}
-        assert bn.Settings.schema["ilRewrite.packs"]["default"] == ["opaque_predicates", "mba_identities"]
+        assert bn.Settings.schema["il_rewrite.packs"]["default"] == ["opaque_predicates", "mba_identities"]
+
+    def test_a_database_cannot_turn_verification_or_the_rules_file_off(self, plugin_env):
+        """A .bndb from someone else may carry rules; only the analyst's own settings may skip their check."""
+        for key in ("il_rewrite.rulesFile", "il_rewrite.verifyUserRules"):
+            assert bn.Settings.schema[key]["ignore"] == ["SettingsProjectScope", "SettingsResourceScope"], key
+
+    def test_registering_twice_logs_no_false_warning(self, plugin_env):
+        plugin_env._register_settings()
+        plugin_env._register_settings()
+        assert bn.Settings().register_setting("il_rewrite.packs", "{}") is False  # as Binary Ninja 6.0 does
+        assert not any("could not register setting" in text for _, text, _ in bn.LOG)
+        assert set(bn.Settings.schema) == {key for key, _ in plugin_env.SETTINGS}
+
+    def test_an_invalid_setting_still_warns(self, plugin_env, monkeypatch):
+        bad = (("il_rewrite.broken", {"title": "Broken", "type": "no such type", "description": "x"}),)
+        monkeypatch.setattr(plugin_env, "SETTINGS", plugin_env.SETTINGS + bad)
+        plugin_env._register_settings()
+        assert [text for level, text, _ in bn.LOG if level == "warn"] == [
+            "IL Rewrite Rules: could not register setting il_rewrite.broken"]
 
     def test_read_config(self, plugin_env):
         config, warnings = plugin_env.read_config()
         assert config.packs == ("opaque_predicates", "mba_identities") and warnings == ()
         settings = bn.Settings()
-        settings.set_string_list("ilRewrite.packs", ["algebraic", "bogus"])
-        settings.set_integer("ilRewrite.verifySamples", 5)
-        settings.set_bool("ilRewrite.annotate", False)
+        settings.set_string_list("il_rewrite.packs", ["algebraic", "bogus"])
+        settings.set_integer("il_rewrite.verifySamples", 5)
+        settings.set_bool("il_rewrite.annotate", False)
         config, warnings = plugin_env.read_config()
         assert config.packs == ("algebraic",) and config.samples == 100 and not config.annotate
         assert len(warnings) == 2
 
     def test_resource_scope(self, plugin_env):
         bv = make_view()
-        bn.Settings().set_string_list("ilRewrite.packs", ["algebraic"], bv)
+        bn.Settings().set_string_list("il_rewrite.packs", ["algebraic"], bv)
         assert plugin_env.read_config(bv)[0].packs == ("algebraic",)
         assert plugin_env.read_config()[0].packs == ("opaque_predicates", "mba_identities")
 
@@ -57,6 +76,55 @@ class TestSettings:
         monkeypatch.setattr(bn.Settings, "get_bool", broken)
         config, _ = plugin_env.read_config()
         assert config.verify is True and config.annotate is True
+
+
+class TestSettingsMigration:
+    """Keys were renamed from ``ilRewrite.*`` to ``il_rewrite.*``; values saved under the old names must survive."""
+
+    def test_keys_follow_the_package_name_and_alias_the_old_keys(self, plugin_env):
+        assert plugin_env.GROUP == "il_rewrite" and plugin_env.LEGACY_GROUP == "ilRewrite"
+        assert len(plugin_env.SETTINGS) == 12
+        for key, properties in plugin_env.SETTINGS:
+            group, name = key.split(".", 1)
+            assert group == "il_rewrite" and "." not in name, key
+            assert properties["aliases"] == [f"ilRewrite.{name}"], key
+            assert bn.Settings.schema[key]["aliases"] == [f"ilRewrite.{name}"], key
+        assert not any(key.startswith("ilRewrite.") for key in bn.Settings.schema)
+
+    def test_user_values_saved_under_the_old_keys_still_apply(self, plugin_env):
+        # What an earlier release left in the user's settings (settings.json), before this one registered.
+        bn.Settings.values.update({
+            "ilRewrite.packs": ["algebraic"],
+            "ilRewrite.userRules": ["mine: ?x * 1 => ?x"],
+            "ilRewrite.verifySamples": 300,
+            "ilRewrite.annotate": False,
+            "ilRewrite.analysisLevel": "hlil",
+        })
+        config, warnings = plugin_env.read_config()
+        assert warnings == ()
+        assert config.packs == ("algebraic",) and config.user_rules == ("mine: ?x * 1 => ?x",)
+        assert config.samples == 300 and config.annotate is False and config.level == "hlil"
+        assert "mine" in [rule.name for rule in plugin_env.CACHE.get(config).rule_set.rules]
+
+    def test_database_values_saved_under_the_old_keys_still_apply(self, plugin_env):
+        bv = make_view()
+        bn.Settings.resource_values[(id(bv), "ilRewrite.packs")] = ["mba_extended"]
+        bn.Settings.resource_values[(id(bv), "ilRewrite.forwardTemporaries")] = False
+        config, _ = plugin_env.read_config(bv)
+        assert config.packs == ("mba_extended",) and config.forward is False
+        assert plugin_env.read_config()[0].packs == ("opaque_predicates", "mba_identities")
+
+    def test_a_value_under_the_new_key_wins(self, plugin_env):
+        bn.Settings.values["ilRewrite.packs"] = ["algebraic"]
+        bn.Settings().set_string_list("il_rewrite.packs", ["opaque_extended"])
+        assert plugin_env.read_config()[0].packs == ("opaque_extended",)
+
+    def test_registering_again_keeps_the_migrated_values(self, plugin_env):
+        bn.Settings.values["ilRewrite.verifySamples"] = 250
+        plugin_env._register_settings()
+        assert plugin_env.register() is True and plugin_env.register() is False
+        assert plugin_env.read_config()[0].samples == 250
+        assert bn.Settings.rejected == []
 
 
 class TestRuleCache:
@@ -72,7 +140,7 @@ class TestRuleCache:
         config, _ = plugin_env.read_config()
         first = plugin_env.CACHE.get(config)
         assert plugin_env.CACHE.get(config) is first and len(calls) == 1
-        bn.Settings().set_string_list("ilRewrite.userRules", ["mine: ?x * 1 => ?x"])
+        bn.Settings().set_string_list("il_rewrite.userRules", ["mine: ?x * 1 => ?x"])
         second = plugin_env.CACHE.get(plugin_env.read_config()[0])
         assert second is not first and len(calls) == 2
         assert "mine" in [rule.name for rule in second.rule_set.rules]
@@ -82,14 +150,14 @@ class TestRuleCache:
 
     def test_eviction(self, plugin_env):
         for samples in range(100, 100 + plugin_env.RuleCache.LIMIT + 3):
-            bn.Settings().set_integer("ilRewrite.verifySamples", samples)
+            bn.Settings().set_integer("il_rewrite.verifySamples", samples)
             plugin_env.CACHE.get(plugin_env.read_config()[0])
         assert len(plugin_env.CACHE) == plugin_env.RuleCache.LIMIT
 
     def test_rules_file(self, plugin_env, tmp_path):
         path = tmp_path / "my.rules"
         path.write_text("file_rule: (?x | ?y) - (?x & ?y) => ?x ^ ?y\nbroken: ?x +\nwrong: ?x + ?y => ?x | ?y\n", encoding="utf-8")
-        bn.Settings().set_string("ilRewrite.rulesFile", str(path))
+        bn.Settings().set_string("il_rewrite.rulesFile", str(path))
         compiled = plugin_env.CACHE.get(plugin_env.read_config()[0])
         assert "file_rule" in [rule.name for rule in compiled.rule_set.rules]
         assert [issue.line for issue in compiled.rule_set.issues] == [2, 3]
@@ -100,7 +168,7 @@ class TestRuleCache:
         assert "other" in [rule.name for rule in recompiled.rule_set.rules]
 
     def test_missing_rules_file(self, plugin_env, tmp_path):
-        bn.Settings().set_string("ilRewrite.rulesFile", str(tmp_path / "missing.rules"))
+        bn.Settings().set_string("il_rewrite.rulesFile", str(tmp_path / "missing.rules"))
         compiled = plugin_env.CACHE.get(plugin_env.read_config()[0])
         assert compiled.warnings and "cannot read" in compiled.warnings[0]
         assert compiled.engine.rules
@@ -122,7 +190,7 @@ class TestSimplify:
         assert task.summary.functions == 1 and task.summary.findings == 2
 
     def test_annotation_can_be_disabled(self, plugin_env):
-        bn.Settings().set_bool("ilRewrite.annotate", False)
+        bn.Settings().set_bool("il_rewrite.annotate", False)
         bv = make_view()
         plugin_env.cmd_find_function(bv, bv.functions[0])
         assert bv.functions[0].comments == {} and METADATA_KEY not in bv.metadata and bv.transactions == 0
@@ -169,7 +237,7 @@ class TestSimplify:
         assert any("1 simplification(s)" in text for level, text, _ in bn.LOG if level == "info")
 
     def test_settings_warnings_are_logged(self, plugin_env):
-        bn.Settings().set_string_list("ilRewrite.packs", ["bogus"])
+        bn.Settings().set_string_list("il_rewrite.packs", ["bogus"])
         plugin_env.cmd_find_all(make_view())
         assert any("unknown rule pack" in text for level, text, _ in bn.LOG if level == "warn")
 
@@ -183,8 +251,8 @@ class TestOtherCommands:
         assert "9 rule(s) checked, 0 failed." in markdown
 
     def test_verify_reports_failures_of_unverified_rules(self, plugin_env):
-        bn.Settings().set_bool("ilRewrite.verifyUserRules", False)
-        bn.Settings().set_string_list("ilRewrite.userRules", ["bad: ?x + ?y => ?x | ?y"])
+        bn.Settings().set_bool("il_rewrite.verifyUserRules", False)
+        bn.Settings().set_string_list("il_rewrite.userRules", ["bad: ?x + ?y => ?x | ?y"])
         bv = make_view()
         plugin_env.cmd_verify_rules(bv)
         assert "1 failed" in bv.reports[0][1] and "[FAIL] bad" in bv.reports[0][2]
@@ -200,10 +268,10 @@ class TestOtherCommands:
         assert any("rule verification failed" in text for level, text, _ in bn.LOG if level == "error")
 
     def test_show_rules(self, plugin_env):
-        bn.Settings().set_string_list("ilRewrite.packs", ["opaque_predicates", "bogus"])
-        bn.Settings().set_string_list("ilRewrite.userRules", ["?x +"])
+        bn.Settings().set_string_list("il_rewrite.packs", ["opaque_predicates", "bogus"])
+        bn.Settings().set_string_list("il_rewrite.userRules", ["?x +"])
         bv = make_view()
-        compiled = plugin_env.cmd_show_rules(bv)
+        compiled = plugin_env.cmd_show_rules(bv).result
         title, markdown, plaintext = bv.reports[0]
         assert title == "IL Rewrite Rules: active rules" and len(compiled.rule_set.rules) == 7
         assert "## Problems" in markdown and "## Settings" in markdown and "unknown rule pack" in plaintext
@@ -240,28 +308,56 @@ class TestOtherCommands:
     def test_export(self, plugin_env, tmp_path):
         path = tmp_path / "export.rules"
         bn.queue_response("save_filename", str(path))
-        assert plugin_env.cmd_export_rules(make_view()) == str(path)
+        assert plugin_env.cmd_export_rules(make_view()).result == str(path)
         text = path.read_text(encoding="utf-8")
         assert text.startswith("# IL Rewrite Rules rules (exported)\n") and "opaque_predicates.xor_self:" in text
         bn.queue_response("save_filename", str(path).encode("utf-8"))
-        assert plugin_env.cmd_export_rules(make_view()) == str(path)
+        assert plugin_env.cmd_export_rules(make_view()).result == str(path)
 
     @pytest.mark.parametrize("answer", [None, "", 5])
     def test_export_cancelled(self, plugin_env, answer):
         if answer is not None:
             bn.queue_response("save_filename", answer)
-        assert plugin_env.cmd_export_rules(make_view()) is None
+        assert plugin_env.cmd_export_rules(make_view()).result is None
 
     def test_export_failure(self, plugin_env, tmp_path):
         bn.queue_response("save_filename", str(tmp_path / "missing" / "x.rules"))
-        assert plugin_env.cmd_export_rules(make_view()) is None
+        assert plugin_env.cmd_export_rules(make_view()).result is None
         assert "cannot write" in bn.MESSAGES[0][1]
 
     def test_clear(self, plugin_env):
         bv = make_view()
         plugin_env.cmd_find_function(bv, bv.functions[0])
-        assert plugin_env.cmd_clear_annotations(bv) == 2
+        assert plugin_env.cmd_clear_annotations(bv).result == 2
         assert bv.functions[0].comments == {} and bv.transactions == 2
+
+
+class TestCommandTasks:
+    """Rule compilation and comment removal can be slow: they run in cancellable background tasks."""
+
+    @pytest.mark.parametrize("name", ["cmd_show_rules", "cmd_export_rules", "cmd_clear_annotations"])
+    def test_slow_commands_run_in_a_background_task(self, plugin_env, name):
+        task = getattr(plugin_env, name)(make_view())
+        assert isinstance(task, plugin_env.CommandTask) and isinstance(task, bn.BackgroundTaskThread)
+        assert task in bn.BackgroundTaskThread.started and task.finished and task.can_cancel
+        assert task.progress.startswith("IL Rewrite Rules: ")
+
+    def test_cancelled_clear_stops_early_and_keeps_the_remaining_sites(self, plugin_env):
+        bv = make_view(functions=3)
+        plugin_env.cmd_find_all(bv)
+        assert len(bv.metadata[METADATA_KEY]["sites"]) == 6
+        bn.BackgroundTaskThread.auto_cancel_after = 1
+        task = plugin_env.cmd_clear_annotations(bv)
+        assert task.cancelled and task.result == 2
+        assert task.progress_history == ["IL Rewrite Rules: removing comments, function 1 of 3"]
+        assert bv.metadata[METADATA_KEY]["sites"] == [[0x1100, 0x1100], [0x1100, 0x1104], [0x1200, 0x1200],
+                                                      [0x1200, 0x1204]]
+        assert bv.functions[0].comments == {} and all(func.comments for func in bv.functions[1:])
+        assert "cancelled after 2 address(es)" in bn.MESSAGES[-1][1]
+        bn.BackgroundTaskThread.auto_cancel_after = None
+        assert plugin_env.cmd_clear_annotations(bv).result == 4
+        assert METADATA_KEY not in bv.metadata and all(func.comments == {} for func in bv.functions)
+        assert bv.transactions == 3  # the Find run and each removal are one undo group each
 
 
 class TestWorkflow:
@@ -308,8 +404,8 @@ class TestWorkflow:
 
     def test_activity_uses_view_settings(self, plugin_env):
         bv = make_view()
-        bn.Settings().set_string_list("ilRewrite.packs", [], bv)
-        bn.Settings().set_bool("ilRewrite.foldConstants", False, bv)
+        bn.Settings().set_string_list("il_rewrite.packs", [], bv)
+        bn.Settings().set_bool("il_rewrite.foldConstants", False, bv)
         func = bv.functions[0]
         context = bn.AnalysisContext(func, func.mlil)
         plugin_env.activity_action(context)
@@ -325,12 +421,19 @@ class TestWorkflow:
 
 
 class TestCommandTable:
-    def test_commands_are_guarded(self, plugin_env):
+    def test_commands_are_guarded(self, plugin_env, monkeypatch):
         plugin_env.register()
         command = bn.PluginCommand.find(MENU + "Remove IL Rewrite Comments")
-        assert command.action(None) is None
+        # the work runs in a background task: a failure there is logged under the command's name, with no result
+        task = command.action(None)
+        assert task.finished and task.result is None
         assert any("Remove IL Rewrite Comments failed" in text for level, text, _ in bn.LOG if level == "error")
         assert command.action.__name__ == "cmd_clear_annotations"
+        # a failure before the task starts never reaches the UI either
+        bn.LOG.clear()
+        monkeypatch.setattr(plugin_env, "CommandTask", None)
+        assert command.action(None) is None
+        assert any("Remove IL Rewrite Comments failed" in text for level, text, _ in bn.LOG if level == "error")
 
     def test_validity(self, plugin_env):
         plugin_env.register()

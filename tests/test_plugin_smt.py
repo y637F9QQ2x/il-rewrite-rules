@@ -1,4 +1,4 @@
-"""The ``ilRewrite.smtProof`` setting: the plugin hands the optional z3 prover to every verification."""
+"""The ``il_rewrite.smtProof`` setting: the plugin hands the optional z3 prover to every verification."""
 
 from __future__ import annotations
 
@@ -36,15 +36,15 @@ def install(monkeypatch, verdict):
 
 class TestSmtSetting:
     def test_setting_is_registered_and_read(self, plugin_env):
-        schema = bn.Settings.schema["ilRewrite.smtProof"]
+        schema = bn.Settings.schema["il_rewrite.smtProof"]
         assert schema["type"] == "boolean" and schema["default"] is True and "z3" in schema["description"]
         assert plugin_env.read_config()[0].smt is True
-        bn.Settings().set_bool("ilRewrite.smtProof", False)
+        bn.Settings().set_bool("il_rewrite.smtProof", False)
         assert plugin_env.read_config()[0].smt is False
 
     def test_user_rules_are_rejected_by_a_confirmed_counterexample(self, plugin_env, monkeypatch):
         install(monkeypatch, ProofVerdict(REFUTED, (("?x", 0x101),)))
-        bn.Settings().set_string_list("ilRewrite.userRules", [HIDDEN])
+        bn.Settings().set_string_list("il_rewrite.userRules", [HIDDEN])
         compiled = plugin_env.CACHE.get(plugin_env.read_config()[0])
         assert "hidden" not in [rule.name for rule in compiled.rule_set.rules]
         assert "found by the SMT solver" in compiled.rule_set.issues[0].message
@@ -52,8 +52,8 @@ class TestSmtSetting:
 
     def test_turning_it_off_keeps_the_sampled_verdict(self, plugin_env, monkeypatch):
         prover, asked = install(monkeypatch, ProofVerdict(REFUTED, (("?x", 0x101),)))
-        bn.Settings().set_bool("ilRewrite.smtProof", False)
-        bn.Settings().set_string_list("ilRewrite.userRules", [HIDDEN])
+        bn.Settings().set_bool("il_rewrite.smtProof", False)
+        bn.Settings().set_string_list("il_rewrite.userRules", [HIDDEN])
         compiled = plugin_env.CACHE.get(plugin_env.read_config()[0])
         assert "hidden" in [rule.name for rule in compiled.rule_set.rules]
         assert asked == [False] and prover.calls == 0 and compiled.guard.prover is None
@@ -68,6 +68,6 @@ class TestSmtSetting:
 
     def test_without_z3_nothing_changes(self, plugin_env, monkeypatch):
         monkeypatch.setattr(smt, "_z3", False)
-        bn.Settings().set_string_list("ilRewrite.userRules", [HIDDEN])
+        bn.Settings().set_string_list("il_rewrite.userRules", [HIDDEN])
         compiled = plugin_env.CACHE.get(plugin_env.read_config()[0])
         assert "hidden" in [rule.name for rule in compiled.rule_set.rules] and compiled.guard.prover is None

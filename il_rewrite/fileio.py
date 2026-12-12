@@ -1,13 +1,20 @@
-"""Bounded, atomic text-file access for rules files."""
+"""Bounded, atomic text-file access for rules files.
+
+This lives outside :mod:`.core`, which does no file I/O.  The plugin deletes
+exactly one kind of file: the temporary file that :func:`write_text_file`
+itself created, after a failed write.  That deletion goes through
+:func:`_delete_own_temporary`, the single, allowlisted place where a file is
+removed (``tests/test_engineering_rules.py`` enforces it).
+"""
 
 from __future__ import annotations
 
 import os
 import tempfile
-from typing import Any
+from typing import AbstractSet, Any
 
-from .errors import ConfigError, ParseError
-from .limits import MAX_RULES_FILE_BYTES
+from .core.errors import ConfigError, ParseError
+from .core.limits import MAX_RULES_FILE_BYTES
 
 __all__ = ["read_text_file", "write_text_file", "file_signature"]
 
@@ -21,8 +28,8 @@ def _check_path(path: Any) -> str:
 def read_text_file(path: str, max_bytes: int = MAX_RULES_FILE_BYTES) -> str:
     """Read a UTF-8 text file of at most ``max_bytes`` bytes (a BOM is dropped).
 
-    Raises :class:`~.errors.ConfigError` when the file cannot be read and
-    :class:`~.errors.ParseError` when it is too large or not valid UTF-8.
+    Raises :class:`~.core.errors.ConfigError` when the file cannot be read and
+    :class:`~.core.errors.ParseError` when it is too large or not valid UTF-8.
     """
     path = _check_path(path)
     try:
@@ -38,6 +45,24 @@ def read_text_file(path: str, max_bytes: int = MAX_RULES_FILE_BYTES) -> str:
         raise ParseError(f"{path} is not valid UTF-8 (byte {exc.start})") from None
 
 
+def _delete_own_temporary(path: str, created: AbstractSet[str]) -> bool:
+    """Delete ``path`` only if it is in ``created``; the plugin's one and only file deletion.
+
+    Allowlist: ``created`` holds exactly the temporary file names that
+    :func:`write_text_file` received from ``tempfile.mkstemp`` during the
+    current call.  Any other path (a user's file, the export target, anything
+    the plugin did not just create) is refused and left untouched.  Returns
+    whether the file was removed.
+    """
+    if path not in created:
+        return False
+    try:
+        os.unlink(path)
+    except OSError:
+        return False
+    return True
+
+
 def write_text_file(path: str, text: str) -> None:
     """Write ``text`` as UTF-8, atomically (temporary file, then rename)."""
     path = _check_path(path)
@@ -49,15 +74,14 @@ def write_text_file(path: str, text: str) -> None:
         handle, temporary = tempfile.mkstemp(prefix=".il-rewrite-", suffix=".tmp", dir=directory)
     except OSError as exc:
         raise ConfigError(f"cannot write {path}: {exc.strerror or exc}") from None
+    created = frozenset((temporary,))
     try:
         with os.fdopen(handle, "wb") as stream:
             stream.write(data)
         os.replace(temporary, path)
     except OSError as exc:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
+        # Only the temporary file created above is cleaned up; ``path`` itself is never deleted.
+        _delete_own_temporary(temporary, created)
         raise ConfigError(f"cannot write {path}: {exc.strerror or exc}") from None
 
 

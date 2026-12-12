@@ -639,7 +639,7 @@ def fold_constant(node: Expr, strict: bool = False) -> Optional[Const]:
             return None
         if not isinstance(node.left, Const) or not isinstance(node.right, Const):
             return None
-        if node.op in (Op.LSL, Op.LSR, Op.ASR) and node.right.value >= node.width:
+        if node.op in (Op.LSL, Op.LSR, Op.ASR) and not 0 <= node.right.value < node.width:
             return None
         try:
             return Const(binary_value(node.op, node.left.value, node.right.value, node.width), node.width)

@@ -13,6 +13,7 @@ from il_rewrite.core.annotate import (
     annotation_line,
     annotation_line_text,
     has_annotations,
+    ledger_is_newer,
     merge_annotations,
     parse_ledger,
     strip_annotations,
@@ -118,6 +119,26 @@ class TestLedger:
         assert len(ledger) == 2 and dropped == 3
         with pytest.raises(ParseError):
             parse_ledger(many, strict=True)
+
+    @pytest.mark.parametrize("value, newer", [
+        ({"format": LEDGER_FORMAT, "version": 2, "sites": [[0, 4]]}, True),
+        ({"format": LEDGER_FORMAT, "version": 9}, True),
+        ({"format": LEDGER_FORMAT, "version": 1, "sites": []}, False),
+        ({"format": LEDGER_FORMAT, "version": 0, "sites": []}, False),
+        ({"format": LEDGER_FORMAT, "version": True, "sites": []}, False),
+        ({"format": LEDGER_FORMAT, "version": "2", "sites": []}, False),
+        ({"format": LEDGER_FORMAT, "version": 2.0, "sites": []}, False),
+        ({"format": "other", "version": 2, "sites": []}, False),
+        ({"version": 2}, False), (None, False), ([], False), ("text", False), (2, False),
+    ])
+    def test_newer_versions_are_recognised(self, value, newer):
+        assert ledger_is_newer(value) is newer
+
+    def test_read_only_ledgers(self):
+        assert Ledger().read_only is False
+        frozen = Ledger({1: [2]}, read_only=True)
+        assert frozen.read_only is True and frozen.sites() == [(1, 2)] and frozen == Ledger({1: [2]})
+        assert parse_ledger({"format": LEDGER_FORMAT, "version": 1, "sites": []})[0].read_only is False
 
     def test_round_trip_fuzz(self):
         rng = random.Random(42)

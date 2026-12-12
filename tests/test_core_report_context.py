@@ -48,7 +48,7 @@ class TestFindingsReport:
     def test_empty_report_names_the_rule_count(self):
         _, text = render_findings("T", [], context=ReportContext(rules_active=9, report_only=True))
         assert "No expression was simplified by the 9 active rule(s)." in text
-        assert "comments not written (ilRewrite.annotate is off)" in text
+        assert "comments not written (il_rewrite.annotate is off)" in text
 
     def test_cancelled_run_explains_missing_comments(self):
         summary = AnalysisSummary(1, 2, 0, cancelled=True)

@@ -6,8 +6,10 @@ replaces earlier annotation lines and keeps every other line of an existing
 
 The :class:`Ledger` lists ``(function start, address)`` pairs that carry
 annotations, so they can be removed later.  It is persisted as view metadata
-under :data:`METADATA_KEY`; :func:`parse_ledger` accepts anything (the value
-comes from a database file) and drops malformed entries instead of failing.
+under :data:`METADATA_KEY` (earlier releases used :data:`LEGACY_METADATA_KEY`,
+which the adapter still reads and moves); :func:`parse_ledger` accepts
+anything (the value comes from a database file) and drops malformed entries
+instead of failing.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from .limits import MAX_COMMENT_LENGTH, MAX_LEDGER_SITES
 __all__ = [
     "TAG",
     "METADATA_KEY",
+    "LEGACY_METADATA_KEY",
     "LEDGER_FORMAT",
     "LEDGER_VERSION",
     "annotation_line",
@@ -28,10 +31,14 @@ __all__ = [
     "has_annotations",
     "Ledger",
     "parse_ledger",
+    "ledger_is_newer",
 ]
 
 TAG = "[il-rewrite]"
-METADATA_KEY = "il_rewrite.annotations"
+#: View metadata key of the ledger (``<package>.state``, versioned by ``format`` and ``version``).
+METADATA_KEY = "il_rewrite.state"
+#: Where earlier releases stored the same ledger; read, merged and removed when the ledger is next saved.
+LEGACY_METADATA_KEY = "il_rewrite.annotations"
 LEDGER_FORMAT = "il-rewrite-ledger"
 LEDGER_VERSION = 1
 _MAX_LINE = 400
@@ -119,13 +126,19 @@ def _address(value: Any) -> Optional[int]:
 
 
 class Ledger:
-    """Annotated addresses grouped by function start."""
+    """Annotated addresses grouped by function start.
 
-    __slots__ = ("_sites", "_count")
+    A ``read_only`` ledger stands for one written by a newer version of the
+    plugin (see :func:`ledger_is_newer`): callers must neither store it nor
+    remove the comments it would list, so that version's records survive.
+    """
 
-    def __init__(self, sites: Optional[Mapping[int, Iterable[int]]] = None) -> None:
+    __slots__ = ("_sites", "_count", "read_only")
+
+    def __init__(self, sites: Optional[Mapping[int, Iterable[int]]] = None, read_only: bool = False) -> None:
         self._sites: Dict[int, Set[int]] = {}
         self._count = 0
+        self.read_only = bool(read_only)
         if sites:
             for function, addresses in sites.items():
                 for address in addresses:
@@ -181,6 +194,18 @@ class Ledger:
             "version": LEDGER_VERSION,
             "sites": [[function, address] for function, address in self.sites()],
         }
+
+
+def ledger_is_newer(value: Any) -> bool:
+    """Whether ``value`` is ledger metadata of a later format version than this plugin writes.
+
+    Such a ledger is not malformed: a newer release of the plugin wrote it.
+    It must be left in place rather than overwritten or removed.
+    """
+    if not isinstance(value, Mapping) or value.get("format") != LEDGER_FORMAT:
+        return False
+    version = value.get("version")
+    return isinstance(version, int) and not isinstance(version, bool) and version > LEDGER_VERSION
 
 
 def parse_ledger(value: Any, strict: bool = False) -> Tuple[Ledger, int]:

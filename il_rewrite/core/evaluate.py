@@ -177,11 +177,11 @@ def binary_value(op: Op, a: int, b: int, width: int, shift_mode: str = "saturate
             return quotient & m
         return (sa - quotient * sb) & m
     if op is Op.LSL:
-        return 0 if b >= width else (a << b) & m
+        return 0 if b < 0 or b >= width else (a << b) & m
     if op is Op.LSR:
-        return 0 if b >= width else (a & m) >> b
+        return 0 if b < 0 or b >= width else (a & m) >> b
     if op is Op.ASR:
-        return (_signed(a & m, width) >> min(b, width)) & m
+        return (_signed(a & m, width) >> (width if b < 0 else min(b, width))) & m
     if op is Op.ROL or op is Op.ROR:
         amount = b % width
         a &= m

@@ -349,6 +349,30 @@ class TestEmissionFidelity:
                 raise AttributeError("x")
 
         assert adapter.MlilRewriter._root_size(cmp, Const(1, 32), Broken(), 4) == 4
+        # a value replaced by a comparison: the comparison keeps its operand size, not its consumer's
+        assert adapter.MlilRewriter._root_size(BinOp(Op.OR, cmp, Const(0, 8), 8), cmp, None, 1) == 4
+        unknown = BinOp(Op.CMPE, Var("a"), Var("b"), 0)
+        assert adapter.MlilRewriter._root_size(BinOp(Op.OR, unknown, Const(0, 8), 8), unknown, None, 1) is None
+        odd = BinOp(Op.CMPE, Var("a", 12), Var("b", 12), 12)
+        assert adapter.MlilRewriter._root_size(BinOp(Op.OR, odd, Const(0, 8), 8), odd, None, 1) is None
+        assert adapter.MlilRewriter._root_size(cmp, BinOp(Op.CMPNE, Var("a", 32), Var("b", 32), 32), None, 4) == 4
+
+    def test_comparison_that_replaces_a_value_keeps_its_operand_size(self):
+        """``r.b = ((a - a) == b) | 0`` becomes ``r.b = 0 == b`` with a 4-byte comparison of 4-byte operands."""
+        for engine in (ENGINE, DEFAULT):
+            b = FunctionBuilder()
+            b.start()
+            comparison = b.mlil.expr(MLIL.MLIL_CMP_E, b.expr("a - a"), b.expr("b"), size=4)
+            value = b.mlil.expr(MLIL.MLIL_OR, comparison, b.mlil.const(1, 0), size=1)
+            b.assign_index("r", value, size=1)
+            b.finish()
+            rewriter, context = rewrite(b, engine)
+            assert rewriter.rewrites == 1
+            statement = context.mlil[0]
+            assert statement.operation == MLIL.MLIL_SET_VAR and statement.size == 1
+            src = statement.src
+            assert src.operation == MLIL.MLIL_CMP_E and src.size == 4
+            assert (src.left.size, src.right.size) == (4, 4)
 
     def test_live_check_and_pointer_helpers(self):
         with pytest.raises(adapter._CannotEmit):
@@ -458,7 +482,74 @@ class TestHlil:
         volatile = adapter.HlilConverter(volatile_loads=True)
         deref = f.expr(HLIL.HLIL_DEREF, f.expr(HLIL.HLIL_VAR, bn_vars.p, size=8), size=4)
         assert "@" in volatile.convert(f.get_expr(deref)).expr.tag
+        pointer = f.expr(HLIL.HLIL_VAR, bn_vars.p, size=8)
+        for read in (f.expr(HLIL.HLIL_DEREF_FIELD, pointer, 4, 0, size=4),
+                     f.expr(HLIL.HLIL_ARRAY_INDEX, pointer, f.expr(HLIL.HLIL_CONST, 2, size=8), size=4),
+                     f.expr(HLIL.HLIL_STRUCT_FIELD, pointer, 8, 0, size=4)):
+            node = volatile.convert(f.get_expr(read)).expr
+            assert isinstance(node, Opaque) and "@" in node.tag
+            node = converter.convert(f.get_expr(read)).expr
+            assert isinstance(node, Opaque) and "@" not in node.tag
         assert not converter.is_value(object())
+
+    @staticmethod
+    def returning(body, engine=DEFAULT, **options):
+        """Analyse an HLIL function ``return <body>`` (``body`` builds the expression with ``f`` and ``var``)."""
+        def statements(f, var):
+            f.current_address = 0x2000
+            return [f.expr(HLIL.HLIL_RET, [body(f, var)])]
+
+        bv = bn.BinaryView(b"\x00" * 0x10, start=0x2000)
+        func = bv.add_function(0x2000, "h", hlil=hlil_function(statements))
+        return adapter.analyze_function(func, engine, level="hlil", **options)
+
+    @pytest.mark.parametrize("operation", [HLIL.HLIL_SUB, HLIL.HLIL_XOR])
+    def test_nested_calls_never_compare_equal(self, operation):
+        """``rand() - rand()`` is not 0: two calls inside one expression are two evaluations."""
+        def body(f, var):
+            return f.expr(operation, f.expr(HLIL.HLIL_CALL, var("g", 8), [], size=4),
+                          f.expr(HLIL.HLIL_CALL, var("g", 8), [], size=4), size=4)
+
+        for engine in (DEFAULT, ENGINE):
+            analysis = self.returning(body, engine)
+            assert analysis.findings == [] and analysis.errors == 0
+
+    def test_nested_assignments_never_compare_equal(self):
+        def body(f, var):
+            first = f.expr(HLIL.HLIL_ASSIGN, var("x"), var("a"), size=4)
+            second = f.expr(HLIL.HLIL_ASSIGN, var("x"), var("a"), size=4)
+            return f.expr(HLIL.HLIL_SUB, first, second, size=4)
+
+        assert self.returning(body).findings == []
+
+    def test_operands_of_nested_calls_are_still_analysed(self):
+        def body(f, var):
+            argument = f.expr(HLIL.HLIL_XOR, var("a"), var("a"), size=4)
+            return f.expr(HLIL.HLIL_SUB, f.expr(HLIL.HLIL_CALL, var("g", 8), [argument], size=4), var("x"), size=4)
+
+        assert [(item.before, item.after) for item in self.returning(body).findings] == [("a ^ a", "0")]
+
+    def test_root_calls_stay_calls_and_nested_calls_are_unique_leaves(self):
+        f = bn.HighLevelILFunction()
+        g = bn.Variable("g")
+        call = f.expr(HLIL.HLIL_CALL, f.expr(HLIL.HLIL_VAR, g, size=8), [], size=4)
+        converter = adapter.HlilConverter()
+        assert converter.convert(f.get_expr(call)).expr == Call(Var("g", 64), [])
+        outer = f.expr(HLIL.HLIL_ADD, call, f.expr(HLIL.HLIL_CONST, 1, size=4), size=4)
+        conversion = converter.convert(f.get_expr(outer))
+        nested = conversion.expr.left
+        assert isinstance(nested, Opaque) and "@" in nested.tag
+        assert [str(item) for item in conversion.deferred] == ["g"]
+
+    @pytest.mark.parametrize("volatile, expected", [(True, []), (False, ["0"])])
+    def test_volatile_loads_cover_field_reads(self, volatile, expected):
+        """``regs->DR ^ regs->DR`` is a memory-mapped register read twice when loads are volatile."""
+        def body(f, var):
+            return f.expr(HLIL.HLIL_XOR, f.expr(HLIL.HLIL_DEREF_FIELD, var("p", 8), 4, 0, size=4),
+                          f.expr(HLIL.HLIL_DEREF_FIELD, var("p", 8), 4, 0, size=4), size=4)
+
+        analysis = self.returning(body, volatile_loads=volatile)
+        assert [item.after for item in analysis.findings] == expected
 
     def test_no_hlil(self):
         bv = bn.BinaryView(b"\x00" * 0x10)

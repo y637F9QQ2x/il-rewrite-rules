@@ -33,19 +33,19 @@ def register_activity(plugin):
 class TestSettings:
     def test_new_settings(self, plugin_env):
         schema = bn.Settings.schema
-        assert schema["ilRewrite.rulesFile"]["uiSelectionAction"] == "file"
-        assert schema["ilRewrite.forwardTemporaries"]["default"] is True
-        assert schema["ilRewrite.analysisLevel"]["enum"] == ["mlil", "hlil"]
-        bn.Settings().set_string("ilRewrite.analysisLevel", "hlil")
-        bn.Settings().set_bool("ilRewrite.forwardTemporaries", False)
+        assert schema["il_rewrite.rulesFile"]["uiSelectionAction"] == "file"
+        assert schema["il_rewrite.forwardTemporaries"]["default"] is True
+        assert schema["il_rewrite.analysisLevel"]["enum"] == ["mlil", "hlil"]
+        bn.Settings().set_string("il_rewrite.analysisLevel", "hlil")
+        bn.Settings().set_bool("il_rewrite.forwardTemporaries", False)
         config, warnings = plugin_env.read_config()
         assert config.level == "hlil" and config.forward is False and warnings == ()
 
 
 class TestFindReport:
     def test_report_explains_itself(self, plugin_env):
-        bn.Settings().set_string_list("ilRewrite.userRules", ["bad: ?x + ?y => ?x | ?y", "?x +"])
-        bn.Settings().set_string_list("ilRewrite.packs", ["opaque_predicates", "mba_identities", "bogus"])
+        bn.Settings().set_string_list("il_rewrite.userRules", ["bad: ?x + ?y => ?x | ?y", "?x +"])
+        bn.Settings().set_string_list("il_rewrite.packs", ["opaque_predicates", "mba_identities", "bogus"])
         bv = make_view()
         task = plugin_env.cmd_find_function(bv, bv.functions[0])
         _, markdown, text = bv.reports[0]
@@ -57,12 +57,12 @@ class TestFindReport:
         assert "[sub\\_1000](binaryninja://?expr=0x1000)" in markdown
 
     def test_nothing_found(self, plugin_env):
-        bn.Settings().set_bool("ilRewrite.annotate", False)
+        bn.Settings().set_bool("il_rewrite.annotate", False)
         bv = make_view([("assign", "r", "a + b")])
         plugin_env.cmd_find_function(bv, bv.functions[0])
         text = bv.reports[0][2]
         assert "No expression was simplified by the 9 active rule(s)." in text
-        assert "comments not written (ilRewrite.annotate is off)" in text
+        assert "comments not written (il_rewrite.annotate is off)" in text
 
     def test_cancelled_runs_write_no_comments(self, plugin_env):
         bn.BackgroundTaskThread.auto_cancel_after = 2
@@ -94,7 +94,7 @@ class TestFindReport:
         assert "Report only: the HLIL was not changed." in bv.reports[0][2]
 
     def test_level_setting_applies_to_find_all(self, plugin_env):
-        bn.Settings().set_string("ilRewrite.analysisLevel", "hlil")
+        bn.Settings().set_string("il_rewrite.analysisLevel", "hlil")
         bv = make_view()
         task = plugin_env.cmd_find_all(bv)
         assert task.summary.functions_without_il == 1  # the fake functions only have MLIL
@@ -104,7 +104,7 @@ class TestFindReport:
         task = plugin_env.cmd_find_function(bv, bv.functions[0])
         assert [item.after for item in task.findings] == ["a + b"] and task.summary.forwarded == 1
         assert "look through single-use temporaries" in bv.reports[0][2]
-        bn.Settings().set_bool("ilRewrite.forwardTemporaries", False)
+        bn.Settings().set_bool("il_rewrite.forwardTemporaries", False)
         assert plugin_env.cmd_find_function(bv, bv.functions[0]).findings == []
 
     def test_report_mentions_rewrites_already_applied(self, plugin_env):
@@ -253,39 +253,39 @@ class TestTestRule:
 
 class TestExportRules:
     def test_user_rules_by_default(self, plugin_env, tmp_path):
-        bn.Settings().set_string_list("ilRewrite.userRules", ["mine: ?x * 1 => ?x"])
+        bn.Settings().set_string_list("il_rewrite.userRules", ["mine: ?x * 1 => ?x"])
         path = tmp_path / "mine.rules"
         bn.queue_response("choice", 0)
         bn.queue_response("save_filename", str(path))
-        assert plugin_env.cmd_export_rules(make_view()) == str(path)
+        assert plugin_env.cmd_export_rules(make_view()).result == str(path)
         text = path.read_text(encoding="utf-8")
         assert "mine: ?x * 1 => ?x" in text and "opaque_predicates" not in text
-        assert "Exported 1 rule(s)" in bn.MESSAGES[-1][1] and "ilRewrite.rulesFile" in bn.MESSAGES[-1][1]
+        assert "Exported 1 rule(s)" in bn.MESSAGES[-1][1] and "il_rewrite.rulesFile" in bn.MESSAGES[-1][1]
         assert ("choice_options", " | ".join(plugin_env._EXPORT_CHOICES)) in bn.PROMPTS
 
     def test_all_rules_round_trip_without_problems(self, plugin_env, tmp_path):
-        bn.Settings().set_string_list("ilRewrite.userRules", ["mine: ?x * 1 => ?x"])
+        bn.Settings().set_string_list("il_rewrite.userRules", ["mine: ?x * 1 => ?x"])
         path = tmp_path / "all.rules"
         bn.queue_response("choice", 1)
         bn.queue_response("save_filename", str(path))
         plugin_env.cmd_export_rules(make_view())
         text = path.read_text(encoding="utf-8")
         assert "opaque_predicates.xor_self:" in text and "they are skipped while their pack is on" in text
-        bn.Settings().set_string_list("ilRewrite.userRules", [])
-        bn.Settings().set_string("ilRewrite.rulesFile", str(path))
+        bn.Settings().set_string_list("il_rewrite.userRules", [])
+        bn.Settings().set_string("il_rewrite.rulesFile", str(path))
         compiled = plugin_env.CACHE.get(plugin_env.read_config()[0])
         assert compiled.rule_set.issues == () and compiled.rule_set.duplicates == 9
         assert "mine" in [rule.name for rule in compiled.rule_set.rules]
 
     def test_choice_cancelled(self, plugin_env):
-        bn.Settings().set_string_list("ilRewrite.userRules", ["mine: ?x * 1 => ?x"])
-        assert plugin_env.cmd_export_rules(make_view()) is None
+        bn.Settings().set_string_list("il_rewrite.userRules", ["mine: ?x * 1 => ?x"])
+        assert plugin_env.cmd_export_rules(make_view()).result is None
 
     def test_only_user_rules_skip_the_question(self, plugin_env, tmp_path):
-        bn.Settings().set_string_list("ilRewrite.packs", [])
-        bn.Settings().set_string_list("ilRewrite.userRules", ["mine: ?x * 1 => ?x"])
+        bn.Settings().set_string_list("il_rewrite.packs", [])
+        bn.Settings().set_string_list("il_rewrite.userRules", ["mine: ?x * 1 => ?x"])
         bn.queue_response("save_filename", str(tmp_path / "x.rules"))
-        assert plugin_env.cmd_export_rules(make_view()) is not None
+        assert plugin_env.cmd_export_rules(make_view()).result is not None
         assert not any(kind == "choice" for kind, _ in bn.PROMPTS)
 
 
@@ -321,10 +321,10 @@ class TestExportFindings:
 class TestRemoveComments:
     def test_messages(self, plugin_env):
         bv = make_view()
-        assert plugin_env.cmd_clear_annotations(bv) == 0
+        assert plugin_env.cmd_clear_annotations(bv).result == 0
         assert bn.MESSAGES[-1][1] == "No IL Rewrite comments were found."
         plugin_env.cmd_find_function(bv, bv.functions[0])
-        assert plugin_env.cmd_clear_annotations(bv) == 2
+        assert plugin_env.cmd_clear_annotations(bv).result == 2
         assert "Removed IL Rewrite comments at 2 address(es)" in bn.MESSAGES[-1][1]
 
     def test_message_box_failure_still_logs(self, plugin_env, monkeypatch):
@@ -338,7 +338,7 @@ class TestRemoveComments:
 
 class TestShowRules:
     def test_blocked_uses_are_listed(self, plugin_env):
-        bn.Settings().set_string_list("ilRewrite.userRules", ["wide: ?x & 0xffffffffffffffff => ?x"])
+        bn.Settings().set_string_list("il_rewrite.userRules", ["wide: ?x & 0xffffffffffffffff => ?x"])
         config = plugin_env.read_config()[0]
         compiled = plugin_env.CACHE.get(config)
         rule = next(rule for rule in compiled.rule_set.rules if rule.name == "wide")
@@ -348,7 +348,7 @@ class TestShowRules:
         plugin_env.cmd_show_rules(bv)
         _, markdown, text = bv.reports[-1]
         assert "## Blocked uses" in markdown and "- wide at 128 bits: NOT equivalent" in text
-        bn.Settings().set_string_list("ilRewrite.userRules", ["sx8: sx(?x) ^ sx(?x) => 0"])
+        bn.Settings().set_string_list("il_rewrite.userRules", ["sx8: sx(?x) ^ sx(?x) => 0"])
         compiled = plugin_env.CACHE.get(plugin_env.read_config()[0])
         sx = next(rule for rule in compiled.rule_set.rules if rule.name == "sx8")
         assert not compiled.guard.allows(sx, 0, 32, (0, 0))
@@ -369,8 +369,8 @@ def test_adapter_rewrite_log_entries_match_the_report_format(plugin_env):
 
 class TestStatementRulesThroughTheGuard:
     def test_store_call_and_phi_rules_fire_with_verification_on(self, plugin_env):
-        bn.Settings().set_string_list("ilRewrite.packs", [])
-        bn.Settings().set_string_list("ilRewrite.userRules", [
+        bn.Settings().set_string_list("il_rewrite.packs", [])
+        bn.Settings().set_string_list("il_rewrite.userRules", [
             "st: [?a].d = ?x ^ ?x => [?a].d = 0",
             "cl: call(?f, ?x ^ ?x) => call(?f, 0)",
             "same: phi(?a, ?a) => ?a",

@@ -46,14 +46,20 @@ def random_leaf(rng: random.Random, widths: bool = True) -> Expr:
     return Opaque(rng.choice(OPAQUE_TEXTS), width, tag)
 
 
-def random_expr(rng: random.Random, depth: int = 5, root: bool = True, leaf=None, widths: bool = True) -> Expr:
-    """Any concrete expression (widths arbitrary and not necessarily consistent, or all 0)."""
+def random_expr(rng: random.Random, depth: int = 5, root: bool = True, leaf=None, widths: bool = True,
+                negative_shifts: bool = False) -> Expr:
+    """Any concrete expression (widths arbitrary and not necessarily consistent, or all 0).
+
+    With ``negative_shifts``, shifts sometimes get a negative width-0 constant
+    as their amount (an MLIL or HLIL constant of unknown size keeps its sign).
+    Without it the random stream is the same as before the option existed.
+    """
     if leaf is None:
         def leaf(generator: random.Random) -> Expr:
             return random_leaf(generator, widths)
 
     def sub(level: int) -> Expr:
-        return random_expr(rng, level, False, leaf, widths)
+        return random_expr(rng, level, False, leaf, widths, negative_shifts)
 
     if depth <= 1 or rng.random() < 0.25:
         return leaf(rng)
@@ -61,7 +67,11 @@ def random_expr(rng: random.Random, depth: int = 5, root: bool = True, leaf=None
     if root and roll < 0.05:
         return Store(sub(depth - 1), sub(depth - 1), rng.choice((0, 1, 4, 3)) if widths else 0)
     if roll < 0.55:
-        return BinOp(rng.choice(BINARY), sub(depth - 1), sub(depth - 1), random_width(rng, widths))
+        op = rng.choice(BINARY)
+        if negative_shifts and op in (Op.LSL, Op.LSR, Op.ASR) and rng.random() < 0.5:
+            left = random_const(rng, rng.choice((8, 32))) if rng.random() < 0.5 else sub(depth - 1)
+            return BinOp(op, left, Const(-rng.randrange(1, 70)), random_width(rng, widths))
+        return BinOp(op, sub(depth - 1), sub(depth - 1), random_width(rng, widths))
     if roll < 0.75:
         return UnaryOp(rng.choice(UNARY), sub(depth - 1), random_width(rng, widths))
     if roll < 0.85:
