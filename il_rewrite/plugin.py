@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import traceback
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -28,8 +29,9 @@ from . import bn_adapter as adapter
 from . import smt
 from .core.config import DEFAULT_SAMPLES, ITERATIONS_RANGE, LEVELS, SAMPLES_RANGE, EngineConfig, normalize_config
 from .core.equivalence import DEFAULT_WIDTHS, verify_rule_widths
-from .core.errors import ConfigError, IlRewriteError, ParseError
+from .core.errors import ConfigError, IlRewriteError, ParseError, VerificationStoppedError
 from .core.guard import RuleGuard
+from .core.limits import MAX_VERIFY_WORK
 from .core.report import (
     AnalysisSummary,
     Finding,
@@ -50,12 +52,14 @@ from .fileio import file_signature, read_text_file, write_text_file
 __all__ = [
     "register",
     "read_config",
+    "verify_work_limit",
     "CompiledRules",
     "RuleCache",
     "CACHE",
     "RewriteLog",
     "REWRITES",
     "LAST_FINDINGS",
+    "ACTIVITY_COMPILE_SECONDS",
     "SimplifyTask",
     "VerifyTask",
     "TestRuleTask",
@@ -97,8 +101,14 @@ ACTIVITY_TITLE = "IL Rewrite Rules: simplify MLIL"
 WORKFLOW_NAMES = ("core.function.metaAnalysis", "core.function.objectiveC")
 WORKFLOW_ANCHOR = "core.function.generateMediumLevelIL"
 MAX_TOTAL_FINDINGS = 50_000
+#: Seconds the workflow activity, on an analysis thread, waits for rules to be verified before it goes on
+#: with the rules verified so far (see :func:`activity_action`).
+ACTIVITY_COMPILE_SECONDS = 5.0
 TEST_RULE_PROMPT = "Rule to test, for example (?x | ?y) - (?x & ?y) => ?x ^ ?y"
 _USER_SCOPE_ONLY = ["SettingsProjectScope", "SettingsResourceScope"]
+#: Number settings a database (resource scope) may set only up to a cap, ``{name: cap}``: a .bndb from
+#: someone else must not be able to raise the cost of verifying the rules it carries.
+_RESOURCE_CAPS = {"verifySamples": DEFAULT_SAMPLES}
 _LEVEL_NAMES = {"mlil": "MLIL", "hlil": "HLIL"}
 
 
@@ -147,7 +157,10 @@ _DEFINITIONS: Tuple[Tuple[str, dict], ...] = (
     )),
     ("verifySamples", _setting(
         "Verification samples", "number", DEFAULT_SAMPLES,
-        "Random samples per width and operand-width combination used to verify a rule.",
+        "Random samples per width and operand-width combination used to verify a rule. A value stored in a "
+        f"database (resource scope) is capped at {DEFAULT_SAMPLES}. Verifying the user and file rules of one "
+        "load is bounded by a work budget that grows with this value; a rule it does not reach is reported as "
+        "'not verified' and not used.",
         minValue=SAMPLES_RANGE[0], maxValue=SAMPLES_RANGE[1],
     )),
     ("maxIterations", _setting(
@@ -197,9 +210,15 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = tuple(
 
 
 def read_config(view: Any = None) -> Tuple[EngineConfig, Tuple[str, ...]]:
-    """Current settings (resource-scoped to ``view`` when given), validated."""
+    """Current settings (resource-scoped to ``view`` when given), validated.
+
+    A number in :data:`_RESOURCE_CAPS` that comes from the database
+    (resource scope) is lowered to its cap, with a warning; the analyst's own
+    (user scope) value is used as it is.
+    """
     settings = Settings()
     raw: Dict[str, Any] = {}
+    notes: List[str] = []
     for key, properties in SETTINGS:
         short = key.split(".", 1)[1]
         kind = properties["type"]
@@ -208,13 +227,40 @@ def read_config(view: Any = None) -> Tuple[EngineConfig, Tuple[str, ...]]:
                 raw[short] = settings.get_string_list(key, view)
             elif kind == "boolean":
                 raw[short] = settings.get_bool(key, view)
+            elif kind == "number" and short in _RESOURCE_CAPS:
+                raw[short] = _capped_integer(settings, key, short, view, notes)
             elif kind == "number":
                 raw[short] = settings.get_integer(key, view)
             else:
                 raw[short] = settings.get_string(key, view)
         except Exception:  # noqa: BLE001 - an unreadable setting falls back to its default
             continue
-    return normalize_config(raw)
+    config, warnings = normalize_config(raw)
+    return config, tuple(notes) + warnings
+
+
+def _capped_integer(settings: Any, key: str, short: str, view: Any, notes: List[str]) -> int:
+    """The integer setting ``key``, lowered to its cap in :data:`_RESOURCE_CAPS` when the database sets it."""
+    value, scope = settings.get_integer_with_scope(key, view)
+    cap = _RESOURCE_CAPS[short]
+    if scope == SettingsScope.SettingsResourceScope and value > cap:
+        notes.append(f"{short}: this database sets {value}, but a database may set at most {cap}; using {cap}")
+        return cap
+    return value
+
+
+def verify_work_limit(samples: int) -> int:
+    """Work budget (check steps) for verifying the user and file rules of one compile at ``samples`` samples.
+
+    The core default, :data:`~.core.limits.MAX_VERIFY_WORK`, is sized for
+    :data:`~.core.config.DEFAULT_SAMPLES`.  The cost of a check grows with
+    the sample count, so the budget is scaled by ``samples /
+    DEFAULT_SAMPLES``, rounded up: rule sets that verify at the default count
+    also verify at a higher one.  A database cannot raise the count above the
+    default (:func:`read_config`), and every compile here polls a stop signal
+    (a task's Cancel button, or the activity's deadline).
+    """
+    return MAX_VERIFY_WORK * max(1, -(-int(samples) // DEFAULT_SAMPLES))
 
 
 @dataclass(frozen=True)
@@ -235,8 +281,15 @@ class CompiledRules:
         return tuple(lines)
 
 
-def compile_rules(config: EngineConfig) -> CompiledRules:
-    """Build (and verify) the active rule set described by ``config``."""
+def compile_rules(config: EngineConfig, should_stop: Optional[Callable[[], bool]] = None,
+                  progress: Optional[Callable[[int, int], None]] = None) -> CompiledRules:
+    """Build (and verify) the active rule set described by ``config``.
+
+    ``should_stop`` and ``progress`` go to :func:`~.core.ruleset.build_rule_set`: once ``should_stop``
+    returns true, the user and file rules not verified yet are left out and the set is marked
+    :attr:`~.core.ruleset.RuleSet.interrupted`.  The work budget of the verification scales with
+    ``config.samples`` (:func:`verify_work_limit`).
+    """
     warnings: List[str] = []
     file_text: Optional[str] = None
     if config.rules_file:
@@ -246,40 +299,122 @@ def compile_rules(config: EngineConfig) -> CompiledRules:
             warnings.append(f"rules file: {exc}")
     prover = smt.make_prover(config.smt)
     rule_set = build_rule_set(config.packs, config.user_rules, file_text, verify=config.verify, samples=config.samples,
-                              prover=prover)
+                              prover=prover, should_stop=should_stop, progress=progress,
+                              work_limit=verify_work_limit(config.samples))
     guard = make_guard(rule_set, config.samples, prover=prover)
     engine = RewriteEngine(rule_set.rules, fold_constants=config.fold_constants, guard=guard)
     return CompiledRules(rule_set, engine, tuple(warnings), guard)
 
 
 class RuleCache:
-    """Compiled rule sets keyed by configuration (thread-safe; the workflow runs concurrently)."""
+    """Compiled rule sets keyed by configuration (thread-safe; the workflow runs concurrently).
+
+    The lock guards only the bookkeeping, never a compile: the first caller
+    for a configuration compiles it while later callers wait for that
+    compile, each polling its own stop signal.  :meth:`clear`, which the UI
+    thread calls, therefore never waits for a compile, and a compile that
+    finishes after a :meth:`clear` is not stored.
+    """
 
     LIMIT = 8
+    #: Seconds between two polls of the stop signal of a caller that waits for another thread's compile.
+    POLL_SECONDS = 0.05
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: Dict[tuple, CompiledRules] = {}
+        self._pending: Dict[tuple, threading.Event] = {}
+        self._generation = 0
 
-    def get(self, config: EngineConfig) -> CompiledRules:
+    def get(self, config: EngineConfig, should_stop: Optional[Callable[[], bool]] = None,
+            progress: Optional[Callable[[int, int], None]] = None, accept_partial: bool = False) -> CompiledRules:
+        """The compiled rules for ``config``, compiled on first use.
+
+        ``should_stop`` is polled while this call compiles, or waits for
+        another thread to compile, the same configuration.  Once it returns
+        true the result leaves out the user and file rules not verified yet
+        (:attr:`~.core.ruleset.RuleSet.interrupted`).  Such a partial result
+        is stored, and a stored one returned, only with ``accept_partial``
+        (the workflow activity); every other caller compiles the full set,
+        which then replaces it.  ``progress`` receives ``(number, total)``
+        before each user or file rule is verified.
+        """
         signature = file_signature(config.rules_file) if config.rules_file else None
         key = (config.rules_key(), signature, config.fold_constants)
+        while True:
+            with self._lock:
+                found = self._entries.get(key)
+                if found is not None and (accept_partial or not found.rule_set.interrupted):
+                    return found
+                pending = self._pending.get(key)
+                if pending is None:
+                    pending = self._pending[key] = threading.Event()
+                    generation = self._generation
+                    break
+            if not self._wait(pending, should_stop):
+                # Stopped while another thread compiles: do not wait any longer.  With the stop signal already
+                # raised this compile leaves out every rule that still needs verifying (it fails closed).
+                with self._lock:
+                    generation = self._generation
+                compiled = self._compile(config, should_stop, progress)
+                self._store(key, compiled, generation, accept_partial)
+                return compiled
+        try:
+            compiled = self._compile(config, should_stop, progress)
+            self._store(key, compiled, generation, accept_partial)
+        finally:
+            with self._lock:
+                if self._pending.get(key) is pending:
+                    del self._pending[key]
+            pending.set()
+        return compiled
+
+    def _wait(self, pending: threading.Event, should_stop: Optional[Callable[[], bool]]) -> bool:
+        """Wait for another thread's compile; ``False`` when ``should_stop`` returned true first."""
+        while not pending.wait(self.POLL_SECONDS):
+            if should_stop is not None and should_stop():
+                return False
+        return True
+
+    @staticmethod
+    def _compile(config: EngineConfig, should_stop: Optional[Callable[[], bool]],
+                 progress: Optional[Callable[[int, int], None]]) -> CompiledRules:
+        options: Dict[str, Any] = {}
+        if should_stop is not None:
+            options["should_stop"] = should_stop
+        if progress is not None:
+            options["progress"] = progress
+        return compile_rules(config, **options)
+
+    def _store(self, key: tuple, compiled: CompiledRules, generation: int, accept_partial: bool) -> None:
+        partial = compiled.rule_set.interrupted
         with self._lock:
-            found = self._entries.get(key)
-            if found is None:
-                found = compile_rules(config)
-                if len(self._entries) >= self.LIMIT:
-                    self._entries.pop(next(iter(self._entries)))
-                self._entries[key] = found
-                for warning in found.warnings:
-                    binaryninja.log_warn(f"{TITLE}: {warning}")
-                for issue in found.rule_set.issues:
-                    binaryninja.log_warn(f"{TITLE}: {issue.describe()}")
-            return found
+            if generation != self._generation or (partial and not accept_partial):
+                return  # cleared meanwhile, or a cancelled compile: the next caller compiles again
+            current = self._entries.get(key)
+            if current is not None and partial and not current.rule_set.interrupted:
+                return  # never replace a full set with a partial one
+            if current is None and len(self._entries) >= self.LIMIT:
+                self._entries.pop(next(iter(self._entries)))
+            self._entries[key] = compiled
+        for warning in compiled.warnings:
+            binaryninja.log_warn(f"{TITLE}: {warning}")
+        for issue in compiled.rule_set.issues:
+            binaryninja.log_warn(f"{TITLE}: {issue.describe()}")
+        if partial:
+            skipped = sum(1 for issue in compiled.rule_set.issues if issue.message.startswith("not verified"))
+            binaryninja.log_warn(
+                f"{TITLE}: verifying the rules took too long during analysis, so {skipped} rule(s) that were not "
+                "verified yet are not applied. Run 'Reanalyze with Current Rules' to verify every rule in a "
+                "background task and then reanalyze."
+            )
 
     def clear(self) -> None:
+        """Forget every compiled set; compiles in progress finish without being stored (this never waits for one)."""
         with self._lock:
+            self._generation += 1
             self._entries.clear()
+            self._pending.clear()
 
     def __len__(self) -> int:
         with self._lock:
@@ -393,6 +528,22 @@ def _log_exception(what: str) -> None:
     binaryninja.log_error(f"{TITLE}: {what} failed:\n{traceback.format_exc()}")
 
 
+def _verifying(number: int, total: int) -> str:
+    """Progress text while user and file rules are verified."""
+    return f"{TITLE}: verifying user rule {number} of {total}"
+
+
+def _compile_in(task: Any, config: EngineConfig) -> CompiledRules:
+    """The compiled rules for a command task: cancellable with the task, which shows the progress."""
+    if task is None:
+        return CACHE.get(config)
+
+    def progress(number: int, total: int) -> None:
+        task.progress = _verifying(number, total)
+
+    return CACHE.get(config, should_stop=lambda: bool(task.cancelled), progress=progress)
+
+
 def _context(compiled: CompiledRules, notes: Sequence[str], level: str, **extra: Any) -> ReportContext:
     return ReportContext(
         rules_active=len(compiled.rule_set.entries),
@@ -442,6 +593,9 @@ class SimplifyTask(BackgroundTaskThread):
     def report_progress(self, text: str) -> None:
         (self.parent or self).progress = text
 
+    def compile_progress(self, number: int, total: int) -> None:
+        self.report_progress(_verifying(number, total))
+
     def analyse(self, config: EngineConfig, engine: Any) -> Tuple[List[Any], AnalysisSummary]:
         level = self.level or config.level
         functions = self.functions if self.functions is not None else list(self.bv.functions)
@@ -481,7 +635,9 @@ class SimplifyTask(BackgroundTaskThread):
         config, warnings = read_config(self.bv)
         for warning in warnings:
             binaryninja.log_warn(f"{TITLE}: {warning}")
-        compiled = CACHE.get(config)
+        # Verifying user rules can take long: it stops when the task is cancelled (the analysis below then
+        # reports the run as cancelled).
+        compiled = CACHE.get(config, should_stop=self.stopped, progress=self.compile_progress)
         engine = self.engine if self.engine is not None else compiled.engine
         annotate = config.annotate if self.annotate is None else self.annotate
         level = self.level or config.level
@@ -526,6 +682,8 @@ class VerifyTask(BackgroundTaskThread):
         self.title = title
         self.report = report
         self.results: List[Tuple[str, str, Dict[int, Any]]] = []
+        #: The run was cancelled before every rule was checked.
+        self.incomplete = False
 
     def run(self) -> None:
         try:
@@ -535,17 +693,35 @@ class VerifyTask(BackgroundTaskThread):
 
     def _run(self) -> None:
         config, _ = read_config(self.bv)
-        rules = self.rules if self.rules is not None else list(CACHE.get(config).rule_set.rules)
-        prover = smt.make_prover(config.smt)
         owner = self.parent or self
+
+        def stopped() -> bool:
+            return bool(owner.cancelled)
+
+        def progress(number: int, total: int) -> None:
+            owner.progress = _verifying(number, total)
+
+        interrupted = False
+        if self.rules is not None:
+            rules = list(self.rules)
+        else:
+            rule_set = CACHE.get(config, should_stop=stopped, progress=progress).rule_set
+            rules, interrupted = list(rule_set.rules), rule_set.interrupted
+        prover = smt.make_prover(config.smt)
         for index, rule in enumerate(rules):
-            if owner.cancelled:
+            if stopped():
                 break
-            owner.progress = f"{TITLE}: verifying rule {index + 1} of {len(rules)}"
-            results = verify_rule_widths(rule, rule.widths or DEFAULT_WIDTHS, config.samples, prover=prover)
+            try:
+                # Cancelling stops the check of the rule in progress too; that rule is then not reported.
+                results = verify_rule_widths(rule, rule.widths or DEFAULT_WIDTHS, config.samples, prover=prover,
+                                             should_stop=stopped)
+            except VerificationStoppedError:
+                break
             self.results.append((rule.name, rule.text, results))
+            owner.progress = f"{TITLE}: verified rule {index + 1} of {len(rules)}"
+        self.incomplete = interrupted or (stopped() and len(self.results) < len(rules))
         if self.report:
-            markdown, plaintext = render_verification(self.title, self.results)
+            markdown, plaintext = render_verification(self.title, self.results, cancelled=self.incomplete)
             _report(self.bv, self.title, markdown, plaintext)
 
 
@@ -725,8 +901,26 @@ def cmd_show_rewrites(bv: Any, func: Any) -> List[Finding]:
 
 
 def cmd_reanalyze(bv: Any) -> bool:
-    """Recompile the rules from the current settings and reanalyze the binary."""
+    """Recompile the rules from the current settings and reanalyze the binary.
+
+    Dropping the compiled rules never waits for a compile in progress, so
+    the UI thread is not blocked.  When user or file rules have to be
+    verified, that runs first in a cancellable background task and the
+    binary is reanalyzed when it is done, so the rewrite activity (which
+    waits at most :data:`ACTIVITY_COMPILE_SECONDS` for verification) finds
+    every rule verified.  Returns whether reanalysis was started, or
+    scheduled after that task.
+    """
     CACHE.clear()
+    config, _ = read_config(bv)
+    if config.verify and (config.user_rules or config.rules_file):
+        task = CommandTask("Reanalyze with Current Rules", lambda: _reanalyze_when_verified(bv, config, task))
+        task.start()
+        return True
+    return _reanalyze(bv)
+
+
+def _reanalyze(bv: Any) -> bool:
     try:
         bv.reanalyze()
     except Exception:  # noqa: BLE001
@@ -737,6 +931,14 @@ def cmd_reanalyze(bv: Any) -> bool:
     return True
 
 
+def _reanalyze_when_verified(bv: Any, config: EngineConfig, task: Any = None) -> bool:
+    if _compile_in(task, config).rule_set.interrupted:
+        _message("Reanalysis was not started because verifying the rules was cancelled. Run 'Reanalyze with "
+                 "Current Rules' again to verify them and reanalyze.")
+        return False
+    return _reanalyze(bv)
+
+
 def cmd_verify_rules(bv: Any) -> VerifyTask:
     task = VerifyTask(bv)
     task.start()
@@ -744,19 +946,23 @@ def cmd_verify_rules(bv: Any) -> VerifyTask:
 
 
 def _start(label: str, action: Callable[..., Any], *args: Any) -> CommandTask:
-    task = CommandTask(label, action, *args)
+    """Run ``action(*args, task)`` in a new :class:`CommandTask` (``task`` is how it sees a cancellation)."""
+    task = CommandTask(label, lambda: action(*args, task))
     task.start()
     return task
 
 
 def cmd_show_rules(bv: Any) -> CommandTask:
-    """Show the active rules; ``result`` is the :class:`CompiledRules`."""
+    """Show the active rules; ``result`` is the :class:`CompiledRules` (``None`` when cancelled)."""
     return _start("Show Active Rules", _show_rules, bv)
 
 
-def _show_rules(bv: Any) -> CompiledRules:
+def _show_rules(bv: Any, task: Any = None) -> Optional[CompiledRules]:
     config, warnings = read_config(bv)
-    compiled = CACHE.get(config)
+    compiled = _compile_in(task, config)
+    if compiled.rule_set.interrupted:
+        binaryninja.log_info(f"{TITLE}: Show Active Rules was cancelled while the rules were being verified")
+        return None
     title = f"{TITLE}: active rules"
     markdown, plaintext = render_rules(title, compiled.rule_set, compiled.blocked())
     notes = list(warnings) + list(compiled.warnings)
@@ -823,9 +1029,12 @@ def cmd_export_rules(bv: Any) -> CommandTask:
     return _start("Export Rules", _export_rules, bv)
 
 
-def _export_rules(bv: Any) -> Optional[str]:
+def _export_rules(bv: Any, task: Any = None) -> Optional[str]:
     config, _ = read_config(bv)
-    compiled = CACHE.get(config)
+    compiled = _compile_in(task, config)
+    if compiled.rule_set.interrupted:
+        binaryninja.log_info(f"{TITLE}: Export Rules was cancelled while the rules were being verified")
+        return None
     entries = compiled.rule_set.entries
     user = compiled.rule_set.user_entries
     choice = 0
@@ -964,11 +1173,19 @@ COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], .
 
 
 def activity_action(context: Any) -> None:
-    """Workflow activity: rewrite the function's MLIL with the active rules (re-entrant)."""
+    """Workflow activity: rewrite the function's MLIL with the active rules (re-entrant).
+
+    It runs on an analysis thread, so it waits at most
+    :data:`ACTIVITY_COMPILE_SECONDS` for user and file rules to be verified.
+    Past that it goes on with the rules verified so far; the others are not
+    applied, and a warning says to run Reanalyze with Current Rules, which
+    verifies them in a cancellable background task.
+    """
     try:
         view = context.view
         config, _ = read_config(view)
-        compiled = CACHE.get(config)
+        deadline = time.monotonic() + ACTIVITY_COMPILE_SECONDS
+        compiled = CACHE.get(config, should_stop=lambda: time.monotonic() >= deadline, accept_partial=True)
         rewriter = adapter.rewrite_mlil(context, compiled.engine, config.max_iterations, config.volatile_loads,
                                         config.forward)
         function = context.function

@@ -32,7 +32,7 @@ All commands are under **Plugins > IL Rewrite Rules**.
 | Rewrite IL of Current Function | Enables the MLIL rewrite activity for this function only and reanalyzes it. |
 | Restore Original IL of Current Function | Disables the activity for this function and reanalyzes it. |
 | Show IL Rewrites Applied to Current Function | Lists every expression the activity replaced in this function during this session, with the rules that fired. |
-| Reanalyze with Current Rules | Reloads the rules from the current settings and reanalyzes every function. Use it after you change rules: functions that were already analyzed keep their old rewrites until they are analyzed again. |
+| Reanalyze with Current Rules | Reloads the rules from the current settings and reanalyzes every function. With `il_rewrite.verifyUserRules` on, it first verifies the user and file rules in a cancellable background task, then reanalyzes; if you cancel that task, nothing is reanalyzed. Use it after you change rules: functions that were already analyzed keep their old rewrites until they are analyzed again. |
 | Verify Active Rules | Re-checks every active rule with the equivalence checker and reports pass/fail with counterexamples. |
 | Show Active Rules | Lists the active rules (with their source and how they terminate), every rule that was rejected with the reason, and every use the soundness guard blocked. |
 | Test a Rule... | Asks for a rule, verifies it, and reports in one window the verdict and where it would apply in the whole binary. A failing rule is marked FAIL at the top; its matches are still listed so you can see where it would be wrong. Nothing is modified. |
@@ -83,8 +83,14 @@ occurs, the original MLIL is kept and an error is logged.
 
 Every rewrite is recorded for the session (see **Show IL Rewrites Applied to
 Current Function**), and the log gets one line per function that changed.
-The activity reads the rules when a function is analysed: after you change
-rules, run **Reanalyze with Current Rules** (or reanalyze the function).
+The activity reads the rules when a function is analysed. It runs on an
+analysis thread, so it waits up to about 5 seconds for user and file rules
+to be verified. If that takes longer, it applies only the rules verified by
+then (and the bundled packs) and logs a warning; **Reanalyze with Current
+Rules**, or a Find, Show, Verify or Export command, verifies the rest. After
+you change rules, run **Reanalyze with Current Rules**: it verifies the rules
+first and then reanalyzes every function. Reanalyzing a single function also
+picks up the new rules, but only those verified within that wait.
 
 ### Looking through temporaries
 
@@ -298,9 +304,13 @@ modulo the width), so a rule must hold whatever the architecture does:
 With `il_rewrite.verifyUserRules` on (the default), user rules and file rules
 are checked when they load, at their `@` widths or at 8, 16, 32 and 64 bits,
 and the soundness guard checks any other use before it happens. Rules that
-fail are not used; they are listed by Show Active Rules, in the Find reports
-and in the log. With it off, user and file rules are used everywhere without
-checks; use that only for rules you have proven yourself.
+fail are not used. Neither are rules that were not verified: the checks of
+one load share a work budget (see Limitations) and stop when the command is
+cancelled or the rewrite activity's wait ends, and every rule they did not
+reach is marked "not verified". Both kinds are listed by Show Active Rules,
+in the Find reports and in the log. With it off, user and file rules are
+used everywhere without checks; use that only for rules you have proven
+yourself.
 
 ## Bundled rule packs
 
@@ -327,7 +337,7 @@ soundness guard checks a bundled rule like any other.
 | `il_rewrite.rulesFile` | Rules file | (empty) | Path of a rules file (with a file picker; read again when its size or modification time changes) |
 | `il_rewrite.verifyUserRules` | Verify user rules | on | Reject user/file rules that fail the equivalence check, and check other widths before use |
 | `il_rewrite.smtProof` | Prove rules with z3 | on | Also prove checks with z3 when the `z3-solver` package is installed (see above) |
-| `il_rewrite.verifySamples` | Verification samples | 2000 | Samples per width and operand-width combination for that check (100 to 100000) |
+| `il_rewrite.verifySamples` | Verification samples | 2000 | Samples per width and operand-width combination for that check (100 to 100000; a value stored in a database is capped at 2000) |
 | `il_rewrite.maxIterations` | Maximum rounds | 100 | Rewriting rounds per expression |
 | `il_rewrite.foldConstants` | Fold constants | on | Evaluate operations whose operands are all constants, for example `0 + 5` after a rule fired |
 | `il_rewrite.volatileLoads` | Treat loads as volatile | off | Never treat two memory reads as equal (for memory-mapped I/O); in HLIL this includes field and array reads |
@@ -337,8 +347,11 @@ soundness guard checks a bundled rule like any other.
 
 All settings except `il_rewrite.rulesFile` and `il_rewrite.verifyUserRules` can
 also be set per binary (resource scope); user rules stored in a database are
-always checked unless you turn verification off in your user settings. The
-workflow activity reads the settings for the view being analysed.
+always checked unless you turn verification off in your user settings. A
+database can set `il_rewrite.verifySamples` to at most 2000, so that it cannot
+raise the cost of checking the rules it carries; a higher value stored there
+is lowered to 2000 with a warning. The workflow activity reads the settings
+for the view being analysed.
 
 Earlier releases named these keys `ilRewrite.*` (for example
 `ilRewrite.userRules`). Each setting lists its old key as an alias, Binary
@@ -373,6 +386,13 @@ hand.
 * The rewrite log of **Show IL Rewrites Applied to Current Function** is kept
   in memory for the session; after a restart it fills again as functions are
   analysed.
+* A rule may list at most 16 widths after `@`.
+* Verifying the user and file rules of one load is bounded by a work budget
+  of check steps (draws of inputs and evaluations of both sides). It is
+  8,000,000 steps for every 2000 samples of `il_rewrite.verifySamples`,
+  rounded up (400,000,000 at 100000). At the default 2000 samples that is
+  about three times what all bundled rules would need as user rules. Rules
+  it cannot reach are listed as "not verified" and not used.
 * The equivalence checker samples values; it is exhaustive only for small
   input spaces (see above); without z3, any other pass is evidence, not a proof.
   With z3, hard nonlinear checks can time out and stay sampled, for

@@ -269,10 +269,13 @@ def _passed(by_width: Mapping[int, EquivalenceResult]) -> str:
 def render_verification(
     title: str,
     results: Sequence[Tuple[str, str, Mapping[int, EquivalenceResult]]],
+    cancelled: bool = False,
 ) -> Tuple[str, str]:
-    """Report of ``(rule name, rule text, {width: result})`` triples."""
+    """Report of ``(rule name, rule text, {width: result})`` triples (``cancelled``: the run stopped early)."""
     failed = sum(1 for _, _, by_width in results if any(not r.equivalent for r in by_width.values()))
     header = f"{len(results)} rule(s) checked, {failed} failed."
+    if cancelled:
+        header += " Cancelled before every rule was checked."
     md: List[str] = [f"# {md_text(title)}", "", md_text(header), ""]
     text: List[str] = [title, "", header, ""]
     if results:

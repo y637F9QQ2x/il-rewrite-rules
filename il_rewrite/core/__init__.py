@@ -7,12 +7,22 @@ from .equivalence import (
     EquivalenceResult,
     ProofProblem,
     ProofVerdict,
+    VerifyBudget,
     check_equivalence,
     signatures,
     verify_rule,
     verify_rule_widths,
 )
-from .errors import ConfigError, EvalError, ExprError, IlRewriteError, ParseError, PatternError, RuleError
+from .errors import (
+    ConfigError,
+    EvalError,
+    ExprError,
+    IlRewriteError,
+    ParseError,
+    PatternError,
+    RuleError,
+    VerificationStoppedError,
+)
 from .expr import BinOp, Call, Const, Expr, Load, Op, Opaque, Phi, Store, UnaryOp, Var
 from .guard import RuleGuard
 from .matcher import Bindings, match
@@ -70,6 +80,8 @@ __all__ = [
     "Store",
     "UnaryOp",
     "Var",
+    "VerificationStoppedError",
+    "VerifyBudget",
     "WidthRef",
     "WildConst",
     "WildExpr",

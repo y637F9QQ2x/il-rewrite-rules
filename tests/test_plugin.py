@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import threading
 
 import pytest
 
@@ -9,6 +11,7 @@ import binaryninja as bn
 from _mlil import build
 from il_rewrite import bn_adapter as adapter
 from il_rewrite.core.annotate import METADATA_KEY, TAG
+from il_rewrite.core.rewriter import parse_rule
 
 MENU = "IL Rewrite Rules\\"
 
@@ -442,3 +445,323 @@ class TestCommandTable:
             assert command.is_valid(*args) is True
             assert command.is_valid(*([None] * len(args))) is False
             assert command.description and command.name.startswith(MENU)
+
+
+#: Rules a database could carry: their where clause is never met, so every draw of every check fails.
+HOSTILE_RULES = [f"r{i}: ?a:const + ?y => ?y + ?a where (?a & 1) == 2 @ 16" for i in range(20)]
+
+
+def _names(compiled):
+    return [rule.name for rule in compiled.rule_set.rules]
+
+
+def _in_thread(function, *args):
+    results = []
+    thread = threading.Thread(target=lambda: results.append(function(*args)), daemon=True)
+    thread.start()
+    return thread, results
+
+
+class TestBoundedCompile:
+    """Regression for the audit finding: compiling user rules held one global lock, could not be cancelled and
+    could run for hours; the UI thread blocked on the same lock in Reanalyze with Current Rules."""
+
+    @staticmethod
+    def blocking_compile(plugin_env, monkeypatch):
+        """``compile_rules`` whose first call blocks until ``release`` is set."""
+        started, release = threading.Event(), threading.Event()
+        calls = []
+        original = plugin_env.compile_rules
+
+        def blocking(config, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                started.set()
+                assert release.wait(30)
+            return original(config, **kwargs)
+
+        monkeypatch.setattr(plugin_env, "compile_rules", blocking)
+        return started, release, calls
+
+    def test_clear_and_reanalyze_never_wait_for_a_compile(self, plugin_env, monkeypatch):
+        started, release, calls = self.blocking_compile(plugin_env, monkeypatch)
+        config, _ = plugin_env.read_config()
+        worker, compiled = _in_thread(plugin_env.CACHE.get, config)
+        assert started.wait(30)
+        clearer, _ = _in_thread(plugin_env.CACHE.clear)
+        clearer.join(30)
+        assert not clearer.is_alive() and worker.is_alive()  # clear() returned while the compile was still blocked
+        bv = make_view()
+        ui, answer = _in_thread(plugin_env.cmd_reanalyze, bv)
+        ui.join(30)
+        assert answer == [True] and bv.reanalyzed == 1 and worker.is_alive()  # neither did the UI command
+        release.set()
+        worker.join(30)
+        assert not worker.is_alive() and len(compiled) == 1
+        assert len(plugin_env.CACHE) == 0  # that compile ended after clear(): its result was not stored
+        again = plugin_env.CACHE.get(config)
+        assert again is not compiled[0] and len(calls) == 2 and len(plugin_env.CACHE) == 1
+
+    def test_waiters_share_one_compile_and_a_stopped_waiter_does_not_wait(self, plugin_env, monkeypatch):
+        bn.Settings().set_string_list("il_rewrite.userRules", ["mine: ?x * 1 => ?x"])
+        started, release, calls = self.blocking_compile(plugin_env, monkeypatch)
+        config, _ = plugin_env.read_config()
+        owner, first = _in_thread(plugin_env.CACHE.get, config)
+        assert started.wait(30)
+        patient, second = _in_thread(plugin_env.CACHE.get, config)
+        impatient, partial = _in_thread(lambda: plugin_env.CACHE.get(config, should_stop=lambda: True))
+        impatient.join(30)
+        assert not impatient.is_alive() and owner.is_alive()  # it stopped waiting while the compile was blocked
+        (result,) = partial
+        assert result.rule_set.interrupted and "mine" not in _names(result)  # fails closed: unverified, unused
+        assert result.rule_set.issues[0].message.startswith("not verified")
+        release.set()
+        owner.join(30)
+        patient.join(30)
+        assert first[0] is second[0] and "mine" in _names(first[0])
+        assert len(calls) == 2  # the owner's compile and the impatient caller's own; none for the patient one
+        assert plugin_env.CACHE.get(config) is first[0]
+
+    def test_a_partial_set_is_kept_only_for_the_activity_and_never_replaces_a_full_one(self, plugin_env):
+        bn.Settings().set_string_list("il_rewrite.userRules", ["mine: ?x * 1 => ?x"])
+        config, _ = plugin_env.read_config()
+        cache = plugin_env.CACHE
+        assert cache.get(config, should_stop=lambda: True).rule_set.interrupted and len(cache) == 0
+        kept = cache.get(config, should_stop=lambda: True, accept_partial=True)
+        assert kept.rule_set.interrupted and "mine" not in _names(kept) and len(cache) == 1
+        assert cache.get(config, accept_partial=True) is kept
+        full = cache.get(config)  # a caller that needs every rule compiles them all, replacing the partial set
+        assert not full.rule_set.interrupted and "mine" in _names(full) and len(cache) == 1
+        assert cache.get(config, should_stop=lambda: True, accept_partial=True) is full
+        (key,) = list(cache._entries)
+        cache._store(key, kept, cache._generation, True)
+        assert cache.get(config) is full
+
+    def test_the_activity_goes_on_after_its_deadline(self, plugin_env, monkeypatch):
+        class Clock:
+            """Each reading is one second later, so the deadline passes after a few polls."""
+
+            now = 0.0
+
+            def monotonic(self):
+                Clock.now += 1.0
+                return Clock.now
+
+        monkeypatch.setattr(plugin_env, "time", Clock())
+        bn.Settings().set_string_list("il_rewrite.userRules", HOSTILE_RULES[:5])
+        compiles = []
+        original = plugin_env.compile_rules
+        monkeypatch.setattr(plugin_env, "compile_rules",
+                            lambda config, **kwargs: compiles.append(kwargs) or original(config, **kwargs))
+        bv = make_view()
+        func = bv.functions[0]
+        original_mlil = func.mlil
+        context = bn.AnalysisContext(func, original_mlil)
+        plugin_env.activity_action(context)
+        assert Clock.now <= 1 + plugin_env.ACTIVITY_COMPILE_SECONDS  # it stopped at the first poll past the deadline
+        assert context.mlil.text() == ["r = a + b", "s = 0", "return r + s"]  # the bundled rules still apply
+
+        def warnings():
+            return [text for level, text, _ in bn.LOG if level == "warn" and "Reanalyze with Current Rules" in text]
+
+        assert len(warnings()) == 1 and "5 rule(s) that were not verified yet are not applied" in warnings()[0]
+        partial = plugin_env.CACHE.get(plugin_env.read_config(bv)[0], accept_partial=True)
+        assert partial.rule_set.interrupted and len(compiles) == 1
+        plugin_env.activity_action(bn.AnalysisContext(func, original_mlil))  # the next function reuses it
+        assert len(compiles) == 1 and len(warnings()) == 1
+        plugin_env.cmd_find_function(bv, func)  # a Find verifies every rule, without a deadline
+        full = plugin_env.CACHE.get(plugin_env.read_config(bv)[0])
+        assert len(compiles) == 2 and not full.rule_set.interrupted
+        assert [issue.message.split(":")[0] for issue in full.rule_set.issues] == ["rejected"] * 5
+
+    def test_find_stops_inside_the_compile_when_cancelled(self, plugin_env, monkeypatch):
+        from il_rewrite.core import ruleset
+
+        bn.Settings().set_string_list("il_rewrite.userRules", HOSTILE_RULES)
+        checked = []
+        original = ruleset.verify_rule
+        monkeypatch.setattr(ruleset, "verify_rule",
+                            lambda rule, width, *args, **kwargs: checked.append(rule.name) or original(rule, width, *args,
+                                                                                                         **kwargs))
+        bn.BackgroundTaskThread.auto_cancel_after = 1  # cancelled as soon as the first rule is being verified
+        bv = make_view()
+        task = plugin_env.cmd_find_all(bv)
+        assert task.progress_history == ["IL Rewrite Rules: verifying user rule 1 of 20"]
+        assert checked == ["r0"]  # stopped inside the first check; the other rules were never checked
+        assert task.summary.cancelled and task.summary.functions == 0 and "cancelled" in bv.reports[0][2]
+        assert len(plugin_env.CACHE) == 0  # a cancelled compile is not kept
+
+    def test_verify_stops_inside_the_compile_when_cancelled(self, plugin_env):
+        bn.Settings().set_string_list("il_rewrite.userRules", HOSTILE_RULES)
+        bn.BackgroundTaskThread.auto_cancel_after = 1
+        bv = make_view()
+        task = plugin_env.cmd_verify_rules(bv)
+        assert task.results == [] and task.incomplete and len(plugin_env.CACHE) == 0
+        assert "0 rule(s) checked, 0 failed. Cancelled before every rule was checked." in bv.reports[0][2]
+
+    def test_verify_stops_inside_the_rule_it_is_checking(self, plugin_env):
+        widths = ", ".join(str(width) for width in range(9, 25))
+        rule = parse_rule(f"slow: ?a:const + ?y => ?y + ?a where (?a & 1) == 2 @ {widths}")
+        polls = []
+
+        class CancelledSoon(plugin_env.VerifyTask):
+            @property
+            def cancelled(self):
+                polls.append(1)
+                return len(polls) > 5
+
+        bv = make_view()
+        task = CancelledSoon(bv, [rule])
+        task.start()
+        assert task.results == [] and task.incomplete and len(polls) < 10
+        assert "Cancelled before every rule was checked." in bv.reports[0][2]
+
+    def test_reanalyze_verifies_user_rules_in_a_background_task_first(self, plugin_env):
+        bn.Settings().set_string_list("il_rewrite.userRules", ["mine: ?x * 1 => ?x"])
+        bv = make_view()
+        assert plugin_env.cmd_reanalyze(bv) is True
+        task = bn.BackgroundTaskThread.started[-1]
+        assert isinstance(task, plugin_env.CommandTask) and task.can_cancel and task.result is True
+        assert task.progress_history == ["IL Rewrite Rules: verifying user rule 1 of 1"]
+        assert bv.reanalyzed == 1 and "reloaded" in bn.MESSAGES[-1][1]
+        assert len(plugin_env.CACHE) == 1 and "mine" in _names(plugin_env.CACHE.get(plugin_env.read_config(bv)[0]))
+
+    def test_a_cancelled_reanalyze_does_not_reanalyze(self, plugin_env):
+        bn.Settings().set_string_list("il_rewrite.userRules", HOSTILE_RULES)
+        bn.BackgroundTaskThread.auto_cancel_after = 1
+        bv = make_view()
+        assert plugin_env.cmd_reanalyze(bv) is True
+        task = bn.BackgroundTaskThread.started[-1]
+        assert task.cancelled and task.result is False and bv.reanalyzed == 0 and len(plugin_env.CACHE) == 0
+        assert "Reanalysis was not started" in bn.MESSAGES[-1][1]
+
+    @pytest.mark.parametrize("name", ["cmd_show_rules", "cmd_export_rules"])
+    def test_show_and_export_stop_when_cancelled_during_the_compile(self, plugin_env, name):
+        bn.Settings().set_string_list("il_rewrite.userRules", HOSTILE_RULES)
+        bn.BackgroundTaskThread.auto_cancel_after = 1
+        bv = make_view()
+        task = getattr(plugin_env, name)(bv)
+        assert task.cancelled and task.result is None and bv.reports == [] and bn.PROMPTS == []
+        assert any("cancelled while the rules were being verified" in text for level, text, _ in bn.LOG
+                   if level == "info")
+
+
+#: Rules an analyst might add: mixed boolean-arithmetic identities (one with a shift) and three-input laws.
+ORDINARY_RULES = [
+    "m0: (?x | ?y) - (?x & ?y) => ?x ^ ?y",
+    "m1: (?x ^ ?y) + 2 * (?x & ?y) => ?x + ?y",
+    "m2: (?x & ?y) + (?x | ?y) => ?x + ?y",
+    "m3: ?x + ?y - 2 * (?x & ?y) => ?x ^ ?y",
+    "m4: (?x & ~?y) - (~?x & ?y) => ?x - ?y",
+    "m5: (?x ^ ?y) + ((?x & ?y) << 1) => ?x + ?y",
+    "m6: (?x ^ ?y) ^ ?z => ?x ^ (?y ^ ?z)",
+    "m7: (?x & ?y) & ?z => ?x & (?y & ?z)",
+    "m8: (?x | ?y) & (?x | ?z) => ?x | (?y & ?z)",
+    "m9: ?x * (?y + ?z) => ?x * ?y + ?x * ?z",
+]
+
+
+class TestVerificationBudget:
+    """The work budget bounds a compile without turning away the rules an analyst writes.
+
+    Regression for the review of the bounded compile: the budget was fixed at the core default, sized for
+    2000 samples, so at a higher sample count ordinary user rules came back 'not verified' and were not used.
+    """
+
+    @staticmethod
+    def recording_budgets(monkeypatch):
+        from il_rewrite.core import ruleset
+
+        budgets = []
+
+        class Recording(ruleset.VerifyBudget):
+            def __init__(self, limit):
+                super().__init__(limit)
+                budgets.append(self)
+
+        monkeypatch.setattr(ruleset, "VerifyBudget", Recording)
+        return budgets
+
+    def test_ten_ordinary_user_rules_at_the_highest_sample_count_are_all_verified(self, plugin_env, monkeypatch):
+        from il_rewrite.core.config import SAMPLES_RANGE
+        from il_rewrite.core.limits import MAX_VERIFY_WORK
+
+        budgets = self.recording_budgets(monkeypatch)
+        settings = bn.Settings()
+        settings.set_string_list("il_rewrite.userRules", ORDINARY_RULES)
+        settings.set_integer("il_rewrite.verifySamples", 100_000)
+        settings.set_bool("il_rewrite.smtProof", False)  # the same steps whether or not z3 is installed
+        config, warnings = plugin_env.read_config()
+        assert config.samples == 100_000 == SAMPLES_RANGE[1] and warnings == ()
+        compiled = plugin_env.compile_rules(config)
+        rule_set = compiled.rule_set
+        assert rule_set.issues == () and not rule_set.incomplete and not rule_set.interrupted
+        user = rule_set.user_entries
+        assert [entry.rule.name for entry in user] == [f"m{index}" for index in range(10)]
+        assert all(entry.verified and [width for width, _ in entry.verification] == [8, 16, 32, 64]
+                   for entry in user)
+        assert all(entry.rule in compiled.engine.rules for entry in user)  # verified and used
+        (budget,) = budgets
+        assert budget.limit == 50 * MAX_VERIFY_WORK == plugin_env.verify_work_limit(config.samples)
+        # They need more steps than the core default allows, so with that budget the last ones were left out.
+        assert MAX_VERIFY_WORK < budget.spent < budget.limit
+
+    @pytest.mark.parametrize("samples, factor", [(100, 1), (1999, 1), (2000, 1), (2001, 2), (4000, 2), (10_000, 5),
+                                                 (99_999, 50), (100_000, 50)])
+    def test_the_budget_scales_with_the_sample_count(self, plugin_env, monkeypatch, samples, factor):
+        from il_rewrite.core.limits import MAX_VERIFY_WORK
+
+        assert plugin_env.verify_work_limit(samples) == factor * MAX_VERIFY_WORK
+        budgets = self.recording_budgets(monkeypatch)
+        bn.Settings().set_string_list("il_rewrite.userRules", ["mine: ?x * 1 => ?x @ 8"])  # exhaustive: cheap
+        bn.Settings().set_integer("il_rewrite.verifySamples", samples)
+        compiled = plugin_env.compile_rules(plugin_env.read_config()[0])
+        assert "mine" in _names(compiled)
+        assert [budget.limit for budget in budgets] == [factor * MAX_VERIFY_WORK]
+
+    def test_core_callers_that_pass_no_limit_keep_the_core_default(self, monkeypatch):
+        from il_rewrite.core.limits import MAX_VERIFY_WORK
+        from il_rewrite.core.ruleset import build_rule_set
+
+        budgets = self.recording_budgets(monkeypatch)
+        build_rule_set([], ["mine: ?x * 1 => ?x @ 8"], samples=100_000)
+        assert [budget.limit for budget in budgets] == [MAX_VERIFY_WORK]
+
+    def test_a_database_cannot_raise_the_sample_count(self, plugin_env, monkeypatch):
+        from il_rewrite.core.config import DEFAULT_SAMPLES
+        from il_rewrite.core.limits import MAX_VERIFY_WORK
+
+        settings = bn.Settings()
+        bv = make_view()
+        settings.set_integer("il_rewrite.verifySamples", 100_000, bv)  # stored in the database (resource scope)
+        config, warnings = plugin_env.read_config(bv)
+        assert config.samples == DEFAULT_SAMPLES == 2000
+        assert warnings == ("verifySamples: this database sets 100000, but a database may set at most 2000; "
+                            "using 2000",)
+        budgets = self.recording_budgets(monkeypatch)
+        settings.set_string_list("il_rewrite.userRules", ["mine: ?x * 1 => ?x @ 8"], bv)
+        assert "mine" in _names(plugin_env.CACHE.get(plugin_env.read_config(bv)[0]))
+        assert [budget.limit for budget in budgets] == [MAX_VERIFY_WORK]  # so the budget is not raised either
+        # The same under the key earlier releases used.
+        legacy = make_view()
+        bn.Settings.resource_values[(id(legacy), "ilRewrite.verifySamples")] = 50_000
+        assert plugin_env.read_config(legacy)[0].samples == 2000
+        # A database may lower the count, and the analyst's own setting is not capped.
+        settings.set_integer("il_rewrite.verifySamples", 500, bv)
+        config, warnings = plugin_env.read_config(bv)
+        assert config.samples == 500 and warnings == ()
+        settings.set_integer("il_rewrite.verifySamples", 100_000)  # user scope
+        assert plugin_env.read_config()[0].samples == 100_000
+        assert plugin_env.read_config(make_view())[0].samples == 100_000
+        assert plugin_env.read_config(bv)[0].samples == 500
+        settings.set_integer("il_rewrite.verifySamples", 2000, bv)  # at the cap: kept, no warning
+        assert plugin_env.read_config(bv) == (dataclasses.replace(config, samples=2000), ())
+
+    def test_an_unreadable_sample_count_falls_back_to_the_default(self, plugin_env, monkeypatch):
+        def broken(self, key, resource=None, scope=None):
+            raise RuntimeError("settings backend failed")
+
+        bn.Settings().set_integer("il_rewrite.verifySamples", 100_000)
+        monkeypatch.setattr(bn.Settings, "get_integer_with_scope", broken)
+        config, warnings = plugin_env.read_config(make_view())
+        assert config.samples == 2000 and warnings == ()

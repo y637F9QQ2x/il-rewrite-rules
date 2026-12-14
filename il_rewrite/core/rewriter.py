@@ -87,6 +87,7 @@ from .limits import (
     MAX_ITERATIONS,
     MAX_MATCH_STEPS,
     MAX_REWRITE_STEPS,
+    MAX_RULE_WIDTHS,
     MAX_WIDTH,
 )
 from .matcher import Bindings, Matcher, root_check_width
@@ -320,6 +321,8 @@ def _check_widths(widths: Any) -> Optional[Tuple[int, ...]]:
         if isinstance(width, bool) or not isinstance(width, int) or not 1 <= width <= MAX_WIDTH:
             raise RuleError(f"rule widths must be integers between 1 and {MAX_WIDTH}")
         found.add(int(width))
+        if len(found) > MAX_RULE_WIDTHS:
+            raise RuleError(f"a rule may list at most {MAX_RULE_WIDTHS} widths")
     if not found:
         raise RuleError("widths must not be empty (use None for every width)")
     return tuple(sorted(found))

@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+import traceback
+
 import pytest
 
-from il_rewrite.core.equivalence import DEFAULT_WIDTHS, EquivalenceResult, check_equivalence, verify_rule, verify_rule_widths
-from il_rewrite.core.errors import ConfigError, EvalError, ParseError
+from il_rewrite.core.equivalence import (
+    DEFAULT_WIDTHS,
+    EquivalenceResult,
+    VerifyBudget,
+    check_equivalence,
+    verify_rule,
+    verify_rule_widths,
+)
+from il_rewrite.core.errors import ConfigError, EvalError, IlRewriteError, ParseError, VerificationStoppedError
 from il_rewrite.core.evaluate import EvalEnv, compile_expr
 from il_rewrite.core.rewriter import parse_rule
 from il_rewrite.core.rule_packs import ALGEBRAIC_IDENTITIES, MBA_EXTENDED, MBA_IDENTITIES, OPAQUE_EXTENDED, OPAQUE_PREDICATES
@@ -179,3 +188,99 @@ def test_result_rendering():
     assert "counterexample (no inputs)" in store.describe() and "store(1, 2, 4)" in store.describe()
     assert "undefined" in store.describe()
     assert EquivalenceResult(False, 8, 0, reason="why").describe() == "NOT equivalent at 8 bits: why"
+
+
+class TestStoppingAndBudget:
+    """``should_stop`` and a shared ``VerifyBudget`` bound a check; neither changes a result that finishes."""
+
+    PASSES = {"_check_exhaustive", "_check_small", "_check_literals", "_check_sampled"}
+
+    def test_a_raised_stop_signal_stops_the_check(self):
+        with pytest.raises(VerificationStoppedError) as info:
+            verify_rule("(?x ^ ?y) + 2*(?x & ?y) => ?x + ?y", 32, should_stop=lambda: True)
+        assert info.value.cancelled is True and str(info.value) == "verification was stopped before it finished"
+        with pytest.raises(VerificationStoppedError):
+            verify_rule_widths("?x ^ ?x => 0", should_stop=lambda: True)
+        with pytest.raises(VerificationStoppedError):
+            verify_rule("sx(?x) => zx(?x)", 32, slots=(8,), should_stop=lambda: True)
+
+    def test_every_pass_polls_while_it_runs(self):
+        """The signal is polled inside each pass, not only before each signature."""
+        seen = set()
+
+        def should_stop():
+            seen.update({frame.name for frame in traceback.extract_stack()} & self.PASSES)
+            return False
+
+        verify_rule("(?x ^ ?y) + 2*(?x & ?y) => ?x + ?y", 8, samples=300, should_stop=should_stop)
+        assert seen == {"_check_exhaustive"}
+        verify_rule("(?x ^ 0x1234) == (?y + 0x55) => (?y + 0x55) == (?x ^ 0x1234)", 32, samples=300,
+                    should_stop=should_stop)
+        assert seen == self.PASSES
+
+    def test_a_stop_inside_the_sampling_loop(self):
+        """A where clause that is never met used to cost every draw with nothing to poll in between."""
+        polls = []
+
+        def should_stop():
+            polls.append({frame.name for frame in traceback.extract_stack()})
+            return len(polls) >= 8
+
+        with pytest.raises(VerificationStoppedError):
+            verify_rule("?a:const + ?y => ?y + ?a where (?a & 1) == 2", 16, samples=100_000, should_stop=should_stop)
+        assert len(polls) == 8 and "_check_sampled" in polls[-1]
+
+    @pytest.mark.parametrize("text", [
+        "(?x ^ ?y) + 2*(?x & ?y) => ?x + ?y",
+        "sx(?x) => zx(?x)",
+        "(?x << ?n) u>> ?n => ?x & (-1 u>> ?n)",
+        "?x == 0xdeadbeef => 0 @ 32",
+        "?a:const + ?y => ?y + ?a where (?a & 1) == 2",
+        "?a:const + ?y => ?y + ?a where ?a == 3",
+        "(?x ^ ?y) ^ ?z => ?x ^ (?y ^ ?z)",
+        "low(zx(?x)) s>> 1 => ?x u>> 1",
+    ])
+    def test_results_are_unchanged_when_nothing_stops_them(self, text):
+        plain = verify_rule_widths(text, samples=300)
+        budget = VerifyBudget(10 ** 9)
+        watched = verify_rule_widths(text, samples=300, should_stop=lambda: False, budget=budget)
+        assert watched == plain and budget.spent > 0 and not budget.exhausted
+
+    def test_a_budget_is_shared_between_checks_and_runs_out(self):
+        budget = VerifyBudget(100_000)
+        assert verify_rule("(?x ^ ?y) + 2*(?x & ?y) => ?x + ?y", 8, samples=100, budget=budget).exhaustive
+        first = budget.spent
+        assert 60_000 < first <= 100_000 and not budget.exhausted  # one step per point of the 8-bit square
+        with pytest.raises(VerificationStoppedError) as info:
+            verify_rule("(?x | ?y) - (?x & ?y) => ?x ^ ?y", 8, samples=100, budget=budget)
+        assert info.value.cancelled is False and "work budget of 100000 steps" in str(info.value)
+        assert budget.exhausted and budget.spent <= 100_000 + 64  # charged every 64 points: at most one poll late
+
+    def test_large_rules_charge_more_steps_per_evaluation(self):
+        small, large = VerifyBudget(10 ** 9), VerifyBudget(10 ** 9)
+        verify_rule("?x + ?y => ?y + ?x", 32, samples=500, budget=small)
+        terms = " + ".join(f"(?x ^ (?y + {i}))" for i in range(20))
+        verify_rule(f"{terms} => {terms} + 0", 32, samples=500, budget=large)
+        assert large.spent > 5 * small.spent
+
+    def test_long_where_clauses_charge_more_steps_per_draw(self):
+        """Every draw evaluates the where conditions, so a long clause that is never met costs more per draw."""
+        short, long = VerifyBudget(10 ** 9), VerifyBudget(10 ** 9)
+        verify_rule("?a:const + ?y => ?y + ?a where (?a & 1) == 2", 16, samples=500, budget=short)
+        conditions = ", ".join(["(?a ^ 0x55) != 1"] * 12)  # 60 nodes, then the condition that is never met
+        verify_rule(f"?a:const + ?y => ?y + ?a where {conditions}, (?a & 1) == 2", 16, samples=500, budget=long)
+        assert long.spent > 3 * short.spent
+
+    def test_argument_validation(self):
+        with pytest.raises(ConfigError):
+            verify_rule("?x ^ ?x => 0", 8, should_stop=5)  # type: ignore[arg-type]
+        with pytest.raises(ConfigError):
+            verify_rule("?x ^ ?x => 0", 8, budget=100)  # type: ignore[arg-type]
+        for bad in (0, -1, True, 1.5, 1 << 70):
+            with pytest.raises(ConfigError):
+                VerifyBudget(bad)  # type: ignore[arg-type]
+
+    def test_the_stop_error_belongs_to_the_package(self):
+        assert issubclass(VerificationStoppedError, IlRewriteError)
+        assert VerificationStoppedError("x").cancelled is True
+        assert VerificationStoppedError("x", cancelled=False).cancelled is False

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import random
+import traceback
 
 import pytest
 
+from il_rewrite.core import ruleset
+from il_rewrite.core.equivalence import VerifyBudget
 from il_rewrite.core.errors import ConfigError, ParseError
 from il_rewrite.core.limits import MAX_RULES, MAX_RULES_TEXT, MAX_TEXT_LENGTH
 from il_rewrite.core.rewriter import parse_rule
@@ -152,3 +155,97 @@ class TestBuildRuleSet:
 def test_issue_describe():
     assert RuleIssue("packs", 0, "msg").describe() == "packs: msg"
     assert RuleIssue("file", 3, "msg").describe() == "file:3: msg"
+
+
+#: The audit's hostile rules: their where clause can never be met, so every draw of every check fails.
+HOSTILE = [f"r{i}: ?a:const + ?y => ?y + ?a where (?a & 1) == 2" for i in range(MAX_RULES)]
+STOPPED = "not verified: verification was stopped before it finished"
+
+
+class TestBoundedVerification:
+    """User rules from a database or a project could make one compile verify for hours; now it is bounded."""
+
+    def test_a_stop_signal_ends_verification_inside_a_check(self):
+        rules = [text + " @ 16" for text in HOSTILE]  # 16 bits: too many inputs to enumerate, so they are sampled
+        polls = []
+
+        def should_stop():
+            polls.append({frame.name for frame in traceback.extract_stack()})
+            return len(polls) >= 10
+
+        rule_set = build_rule_set([], rules, samples=2000, should_stop=should_stop)
+        assert rule_set.rules == () and len(rule_set.issues) == len(rules)
+        assert all(issue.message == STOPPED for issue in rule_set.issues)  # fails closed: none is used
+        assert rule_set.incomplete and rule_set.interrupted
+        assert len(polls) == 10  # nothing was checked after the signal
+        assert "_check_sampled" in polls[-1]  # it fired inside the sampling loop of the first rule, not between rules
+
+    @pytest.mark.parametrize("through", ["argument", "default"])
+    def test_the_work_budget_bounds_a_build_without_a_stop_signal(self, monkeypatch, through):
+        budgets = []
+
+        class Recording(VerifyBudget):
+            def __init__(self, limit):
+                super().__init__(limit)
+                budgets.append(self)
+
+        monkeypatch.setattr(ruleset, "VerifyBudget", Recording)
+        if through == "argument":
+            rule_set = build_rule_set([], HOSTILE, samples=2000, work_limit=300_000)
+        else:
+            monkeypatch.setattr(ruleset, "MAX_VERIFY_WORK", 300_000)
+            rule_set = build_rule_set([], HOSTILE, samples=2000)
+        assert rule_set.rules == () and len(rule_set.issues) == len(HOSTILE)
+        rejected = [issue for issue in rule_set.issues if issue.message.startswith("rejected: ")]
+        skipped = [issue for issue in rule_set.issues if issue.message.startswith("not verified: ")]
+        assert rejected and skipped and len(rejected) + len(skipped) == len(HOSTILE)
+        assert "work budget of 300000 steps" in skipped[0].message
+        assert rule_set.incomplete and not rule_set.interrupted
+        (budget,) = budgets
+        assert 300_000 < budget.spent <= 300_000 + 64  # charged every 64 points, then nothing more was checked
+
+    def test_failing_rules_stop_at_their_first_failing_width(self, monkeypatch):
+        calls = []
+        original = ruleset.verify_rule
+
+        def counting(rule, width, *args, **kwargs):
+            calls.append((rule.name, width))
+            return original(rule, width, *args, **kwargs)
+
+        monkeypatch.setattr(ruleset, "verify_rule", counting)
+        rule_set = build_rule_set([], ["bad: ?x + ?y => ?x | ?y", "good: (?x | ?y) - (?x & ?y) => ?x ^ ?y"],
+                                  samples=500)
+        assert calls == [("bad", 8), ("good", 8), ("good", 16), ("good", 32), ("good", 64)]
+        assert rule_set.issues[0].message.startswith("rejected: NOT equivalent at 8 bits")
+        assert [width for width, _ in rule_set.entries[0].verification] == [8, 16, 32, 64]
+
+    def test_valid_rule_sets_are_unchanged_by_the_bounds(self):
+        rules = ["good: (?x | ?y) - (?x & ?y) => ?x ^ ?y", "bad: ?x + ?y => ?x | ?y", "m: ?x & 0xffffffff => ?x @ 32",
+                 "w: ?a:const + ?y => ?y + ?a where ?a == 3", "s: sx(?x) => zx(?x)"]
+        plain = build_rule_set(["opaque_predicates"], rules, "f: ?x - ?x => 0\n", samples=300)
+        watched = build_rule_set(["opaque_predicates"], rules, "f: ?x - ?x => 0\n", samples=300,
+                                 should_stop=lambda: False, progress=lambda number, total: None)
+        assert watched == plain and not plain.incomplete and not plain.interrupted
+
+    def test_progress(self):
+        seen = []
+        build_rule_set([], ["a: ?x ^ ?x => 0", "?x +", "b: ?x - ?x => 0"], "c: ?x | 0 => ?x\n", samples=100,
+                       progress=lambda number, total: seen.append((number, total)))
+        assert seen == [(1, 3), (2, 3), (3, 3)]
+
+    def test_after_a_stop_later_rules_are_still_checked_for_name_clashes(self):
+        rule_set = build_rule_set(["opaque_predicates"], ["a: ?x ^ ?x => 0", "opaque_predicates.xor_self: ?x - ?x => 0"],
+                                  should_stop=lambda: True)
+        messages = [issue.message for issue in rule_set.issues]
+        assert messages[0] == STOPPED and "already used by pack opaque_predicates" in messages[1]
+        assert len(rule_set.rules) == len(pack_rules("opaque_predicates"))  # bundled rules need no verification
+
+    def test_unverified_builds_ignore_the_bounds(self):
+        rule_set = build_rule_set([], ["bad: ?x + ?y => ?x | ?y"], verify=False, should_stop=lambda: True, work_limit=1)
+        assert [rule.name for rule in rule_set.rules] == ["bad"] and not rule_set.incomplete
+
+    @pytest.mark.parametrize("kwargs", [{"should_stop": 5}, {"progress": "x"}, {"work_limit": 0}, {"work_limit": True},
+                                        {"widths": (0,)}, {"widths": (8, 2048)}])
+    def test_argument_validation(self, kwargs):
+        with pytest.raises(ConfigError):
+            build_rule_set([], ["bad: ?x + ?y => ?x | ?y"], samples=100, **kwargs)

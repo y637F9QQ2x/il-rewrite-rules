@@ -65,6 +65,17 @@ a pass is strong evidence, not a proof, unless an optional decision
 procedure (``prover``, such as the z3 back end in :mod:`il_rewrite.smt`)
 proves the signature (``proved=True``).  Its counterexamples are confirmed
 by evaluating both sides before a rule is rejected.
+
+Stopping
+--------
+A check can take long (many signatures, many samples, ``where`` conditions
+that are rarely met), so :func:`verify_rule` takes an optional stop signal
+(``should_stop``) and an optional :class:`VerifyBudget` of check steps that
+several checks may share.  Both are polled once per signature and every
+:data:`_POLL_EVERY` iterations of each pass, including draws that did not
+meet the constraints; when the signal fires or the budget runs out,
+:class:`~.errors.VerificationStoppedError` is raised and there is no
+verdict.  Neither changes a result that finishes.
 """
 
 from __future__ import annotations
@@ -77,7 +88,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .canonical import is_consistent
-from .errors import ConfigError, EvalError, ExprError, RuleError
+from .errors import ConfigError, EvalError, ExprError, RuleError, VerificationStoppedError
 from .evaluate import EvalEnv, Value, binary_value, compile_expr
 from .expr import (
     COMPARISON_OPS,
@@ -97,7 +108,7 @@ from .expr import (
     iter_nodes,
     to_signed,
 )
-from .limits import MAX_SAMPLES, MAX_WIDTH
+from .limits import MAX_SAMPLES, MAX_VERIFY_WORK, MAX_WIDTH
 from .matcher import SELF, free_slots
 from .pattern import COMPLEMENT_OF, EQ, MASK, WildConst, Wildcard, WildExpr, WildVar, value_width
 from .printer import format_number, format_pattern
@@ -114,6 +125,7 @@ __all__ = [
     "DEFAULT_WIDTHS",
     "STANDARD_WIDTHS",
     "MAX_SIGNATURES",
+    "VerifyBudget",
     "check_equivalence",
     "verify_rule",
     "verify_rule_widths",
@@ -148,6 +160,10 @@ _SOLVE_TRIES = 6
 #: Evaluations one bit-by-bit search may use (see :meth:`_Inverter.lift`), and all searches of one check.
 _LIFT_CALL_BUDGET = 4096
 _LIFT_BUDGET = 32_768
+#: Iterations of a check pass between two polls of the stop signal and charges of the work budget.
+_POLL_EVERY = 64
+#: Nodes of both sides that one check step stands for: evaluating a larger rule charges several steps.
+_NODES_PER_STEP = 16
 _UNDEFINED = object()
 _SHIFTS = frozenset({Op.LSL, Op.LSR, Op.ASR})
 
@@ -294,6 +310,70 @@ def _check_int(value: Any, what: str, low: int, high: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
         raise ConfigError(f"{what} must be an integer between {low} and {high}")
     return int(value)
+
+
+class VerifyBudget:
+    """Check steps that several verifications may spend together (see "Stopping" in the module docstring).
+
+    A step is one evaluation of both sides of the rule, or one draw of an
+    assignment (including draws that did not meet the constraints).  A
+    larger rule is charged several steps for each: one per
+    :data:`_NODES_PER_STEP` nodes of both sides (in every shift convention)
+    for an evaluation, and one per :data:`_NODES_PER_STEP` nodes of its
+    ``where`` conditions for a draw, which evaluates them.  So steps cost
+    roughly comparable time, but the count is deterministic and is not a
+    measure of time: the searches a draw makes to solve comparisons have
+    their own bounds (:data:`_LIFT_BUDGET`), and the time of an optional
+    prover is not counted (it has its own time limits).  :func:`verify_rule`
+    charges the budget as it goes and raises
+    :class:`~.errors.VerificationStoppedError` (``cancelled=False``) once
+    more than ``limit`` steps were spent (at most one poll interval late),
+    so the steps of a batch of checks are bounded whatever the rules,
+    widths and sample counts.  Not thread-safe: use one budget per thread.
+    """
+
+    __slots__ = ("limit", "spent")
+
+    def __init__(self, limit: int = MAX_VERIFY_WORK) -> None:
+        self.limit = _check_int(limit, "work limit", 1, 1 << 62)
+        self.spent = 0
+
+    @property
+    def exhausted(self) -> bool:
+        return self.spent > self.limit
+
+    def charge(self, steps: int) -> None:
+        """Count ``steps``; raise once more than ``limit`` were spent."""
+        self.spent += steps
+        if self.spent > self.limit:
+            raise VerificationStoppedError(f"verification exceeded its work budget of {self.limit} steps",
+                                           cancelled=False)
+
+
+class _Work:
+    """What one :func:`verify_rule` call polls: a shared :class:`VerifyBudget` and the caller's stop signal."""
+
+    __slots__ = ("budget", "should_stop")
+
+    def __init__(self, budget: Optional[VerifyBudget], should_stop: Optional[Callable[[], bool]]) -> None:
+        self.budget = budget
+        self.should_stop = should_stop
+
+    def charge(self, steps: int) -> None:
+        if self.budget is not None:
+            self.budget.charge(steps)
+        if self.should_stop is not None and self.should_stop():
+            raise VerificationStoppedError("verification was stopped before it finished")
+
+
+def _work(should_stop: Any, budget: Any) -> Optional[_Work]:
+    if should_stop is not None and not callable(should_stop):
+        raise ConfigError("should_stop must be callable")
+    if budget is not None and not isinstance(budget, VerifyBudget):
+        raise ConfigError("budget must be a VerifyBudget")
+    if should_stop is None and budget is None:
+        return None
+    return _Work(budget, should_stop)
 
 
 # ---------------------------------------------------------------------------
@@ -981,6 +1061,8 @@ class _Sampler:
                 self.solvers.append((key, compile_expr(formula, width)))
                 break
         self.drawn = [symbol for symbol in self.symbols if symbol.key not in solved]
+        #: Assignments drawn so far by :meth:`assignment`, including those that did not meet the constraints.
+        self.attempts = 0
 
     def draw(self, symbol: _Symbol, previous: List[int]) -> int:
         rng = self.rng
@@ -1009,6 +1091,7 @@ class _Sampler:
 
     def assignment(self) -> Optional[Dict[str, int]]:
         for _ in range(_ATTEMPTS):
+            self.attempts += 1
             values: Dict[str, int] = {}
             previous: List[int] = []
             self.new_salt()
@@ -1173,15 +1256,23 @@ def _run_sample(lhs: Any, rhs: Any, env: EvalEnv) -> Tuple[Any, Any]:
 class _Context:
     """Everything one signature check needs."""
 
-    def __init__(self, rule: RewriteRule, plan: _Plan, width: int, samples: int, seed: int) -> None:
+    def __init__(self, rule: RewriteRule, plan: _Plan, width: int, samples: int, seed: int,
+                 work: Optional[_Work] = None) -> None:
         self.rule = rule
         self.plan = plan
         self.width = width
         self.samples = samples
+        #: Budget and stop signal polled by the passes (``None``: run to the end).
+        self.work = work
+        self._charged_attempts = 0
         self.lhs = compile_expr(plan.lhs, width)
         self.rhs = compile_expr(plan.rhs, width)
         self.symbols = _symbols(plan.lhs, plan.rhs, width)
         self.modes = ("saturate", "modulo") if _shifts(plan.lhs, plan.rhs) else ("saturate",)
+        #: Work steps charged per iteration of a pass (one evaluation of both sides in every shift convention).
+        self.unit = 1 + (plan.lhs.node_count + plan.rhs.node_count) * len(self.modes) // _NODES_PER_STEP
+        #: Work steps charged per drawn assignment (a draw evaluates the ``where`` conditions).
+        self.draw_unit = 1 + sum(guard.node_count for guard in rule.guards) // _NODES_PER_STEP
         signature = ",".join(str(item) for item in plan.signature)
         self.rng = random.Random(f"il-rewrite:{seed}:{width}:{plan.variant}:{signature}:{rule.text}")
         self.env = EvalEnv(width=width, rng=self.rng)
@@ -1221,6 +1312,31 @@ class _Context:
             return False
         cost = space * (self.plan.lhs.node_count + self.plan.rhs.node_count) * len(self.modes)
         return cost <= _EXHAUSTIVE_BUDGET
+
+    def charge(self, iterations: int) -> None:
+        """Charge ``iterations`` loop iterations and the draws made since the last charge; poll the stop signal."""
+        if self.work is not None:
+            attempts = self.sampler.attempts
+            self.work.charge(iterations * self.unit + (attempts - self._charged_attempts) * self.draw_unit)
+            self._charged_attempts = attempts
+
+
+def _polled(items: Iterable[Any], context: _Context) -> Iterable[Any]:
+    """``items``, charging the work and polling the stop signal every :data:`_POLL_EVERY` of them.
+
+    Without a budget or stop signal ``items`` is returned as it is, so an
+    unbounded check runs exactly as before.
+    """
+    if context.work is None:
+        return items
+    return _charging(items, context)
+
+
+def _charging(items: Iterable[Any], context: _Context) -> Iterable[Any]:
+    for index, item in enumerate(items):
+        if index and not index % _POLL_EVERY:
+            context.charge(_POLL_EVERY)
+        yield item
 
 
 def _result(context: _Context, equivalent: bool, compared: int, undefined: int, exhaustive: bool,
@@ -1264,7 +1380,7 @@ def _result(context: _Context, equivalent: bool, compared: int, undefined: int, 
 def _check_sampled(context: _Context) -> EquivalenceResult:
     sampler = context.sampler
     compared = undefined = failures = 0
-    for _ in range(context.samples):
+    for _ in _polled(range(context.samples), context):
         assignment = sampler.assignment()
         if assignment is None:
             failures += 1
@@ -1289,7 +1405,7 @@ def _check_exhaustive(context: _Context) -> EquivalenceResult:
     keys = [symbol.key for symbol in context.symbols]
     ranges = [range(1 << symbol.width) for symbol in context.symbols]
     compared = undefined = 0
-    for combo in itertools.product(*ranges):
+    for combo in _polled(itertools.product(*ranges), context):
         assignment = dict(zip(keys, combo))
         if not sampler.satisfied(assignment):
             continue
@@ -1329,7 +1445,7 @@ def _check_small(context: _Context) -> Tuple[Optional[EquivalenceResult], int]:
         return None, 0
     keys = [symbol.key for symbol in context.symbols]
     compared = 0
-    for combo in itertools.product(*ranges):
+    for combo in _polled(itertools.product(*ranges), context):
         assignment = dict(zip(keys, combo))
         if not context.sampler.satisfied(assignment):
             continue
@@ -1390,7 +1506,7 @@ def _check_literals(context: _Context) -> Tuple[Optional[EquivalenceResult], int
     that its operands are equal or one apart (:class:`_Inverter`).
     """
     compared = 0
-    for point, salt in _literal_points(context):
+    for point, salt in _polled(_literal_points(context), context):
         if not context.sampler.complete(point):
             continue
         outcome, _ = context.compare(point, 0, salt)
@@ -1401,8 +1517,10 @@ def _check_literals(context: _Context) -> Tuple[Optional[EquivalenceResult], int
 
 
 def _check_signature(rule: RewriteRule, plan: _Plan, width: int, samples: int, seed: int,
-                     prover: Optional[Prover] = None) -> EquivalenceResult:
-    context = _Context(rule, plan, width, samples, seed)
+                     prover: Optional[Prover] = None, work: Optional[_Work] = None) -> EquivalenceResult:
+    if work is not None:
+        work.charge(1)  # once per signature, before any pass starts
+    context = _Context(rule, plan, width, samples, seed, work)
     if context.exhaustive():
         return _check_exhaustive(context)
     failure, small = _check_small(context)
@@ -1472,6 +1590,8 @@ def verify_rule(
     slots: Optional[Sequence[int]] = None,
     variant: int = 0,
     prover: Optional[Prover] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    budget: Optional[VerifyBudget] = None,
 ) -> EquivalenceResult:
     """Check ``rule`` at root ``width``; see the module docstring.
 
@@ -1480,10 +1600,14 @@ def verify_rule(
     ``variant`` selects another spelling of the pattern
     (:attr:`~.rewriter.RewriteRule.variants`).  ``prover``, when given, is
     asked about every signature the sampling passes accepted and was not
-    checked exhaustively (see :func:`_check_proof`).
+    checked exhaustively (see :func:`_check_proof`).  ``should_stop`` (a
+    callable) and ``budget`` (a :class:`VerifyBudget`) bound the work: when
+    the callable returns true or the budget runs out,
+    :class:`~.errors.VerificationStoppedError` is raised.
     """
     if prover is not None and not callable(prover):
         raise ConfigError("prover must be callable")
+    work = _work(should_stop, budget)
     rule = _as_rule(rule)
     width = _check_int(width, "width", 1, MAX_WIDTH)
     samples = _check_int(samples, "samples", 1, MAX_SAMPLES)
@@ -1507,7 +1631,7 @@ def verify_rule(
                 return EquivalenceResult(False, width, 0, reason="an operand has an unknown width",
                                          operand_widths=signature)
             return EquivalenceResult(True, width, 0, reason="the rule cannot apply with these operand widths")
-        return _check_signature(rule, plan, width, samples, seed, prover)
+        return _check_signature(rule, plan, width, samples, seed, prover, work)
     total = undefined = small = literal = 0
     exhaustive = True
     proved = proofs = 0
@@ -1515,7 +1639,7 @@ def verify_rule(
     for signature in checked_signatures(rule, width, variant):
         plan = _plan(rule, variant, width, signature)
         assert plan is not None
-        result = _check_signature(rule, plan, width, samples, seed, prover)
+        result = _check_signature(rule, plan, width, samples, seed, prover, work)
         if not result.equivalent:
             return result
         proved += result.proved or result.exhaustive
@@ -1593,8 +1717,15 @@ def verify_rule_widths(
     samples: int = 10000,
     seed: int = 0,
     prover: Optional[Prover] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    budget: Optional[VerifyBudget] = None,
 ) -> Dict[int, EquivalenceResult]:
-    """Check ``rule`` at each width (default: the rule's own widths, else 8/16/32/64); see :func:`verify_rule`."""
+    """Check ``rule`` at each width (default: the rule's own widths, else 8/16/32/64); see :func:`verify_rule`.
+
+    Every width is checked, also after one fails.  ``should_stop`` and
+    ``budget`` apply to all of them together.
+    """
     rule = _as_rule(rule)
     chosen = tuple(widths) if widths is not None else (rule.widths or DEFAULT_WIDTHS)
-    return {width: verify_rule(rule, width, samples, seed, prover=prover) for width in chosen}
+    return {width: verify_rule(rule, width, samples, seed, prover=prover, should_stop=should_stop, budget=budget)
+            for width in chosen}

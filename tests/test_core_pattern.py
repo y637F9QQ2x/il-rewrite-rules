@@ -323,3 +323,37 @@ class TestWildcards:
 ])
 def test_rule_names(name, valid):
     assert is_valid_rule_name(name) is valid
+
+
+class TestRuleWidthLimit:
+    """Each width after '@' is verified on its own, so a rule may list at most MAX_RULE_WIDTHS of them."""
+
+    def test_sixteen_widths_parse_and_seventeen_do_not(self):
+        from il_rewrite.core.limits import MAX_RULE_WIDTHS
+
+        assert MAX_RULE_WIDTHS == 16
+        sixteen = ", ".join(str(width) for width in range(9, 25))
+        assert parse_rule_parts(f"r: ?x ^ ?x => 0 @ {sixteen}").widths == tuple(range(9, 25))
+        with pytest.raises(ParseError, match="at most 16 widths") as info:
+            parse_rule_parts(f"r: ?x ^ ?x => 0 @ {sixteen}, 25")
+        assert info.value.column is not None
+
+    def test_repeated_widths_do_not_count(self):
+        repeated = ", ".join(["8", "16"] * 200)
+        assert parse_rule_parts(f"r: ?x ^ ?x => 0 @ {repeated}").widths == (8, 16)
+
+    def test_the_hostile_width_list_is_rejected_early(self):
+        """The audit's trigger: every width from 9 to 1024 (about 5000 characters) after one rule."""
+        every = ", ".join(str(width) for width in range(9, 1025))
+        with pytest.raises(ParseError, match="at most 16 widths"):
+            parse_rule_parts(f"r: ?a:const + ?y => ?y + ?a where (?a & 1) == 2 @ {every}")
+
+    def test_rules_built_in_code_have_the_same_limit(self):
+        from il_rewrite.core.errors import RuleError
+        from il_rewrite.core.rewriter import RewriteRule
+
+        pattern, replacement = parse_pattern("?x ^ ?x"), parse_pattern("0")
+        assert RewriteRule(pattern, replacement, "r", widths=range(1, 17)).widths == tuple(range(1, 17))
+        assert RewriteRule(pattern, replacement, "r", widths=[8] * 100).widths == (8,)
+        with pytest.raises(RuleError, match="at most 16 widths"):
+            RewriteRule(pattern, replacement, "r", widths=range(1, 18))

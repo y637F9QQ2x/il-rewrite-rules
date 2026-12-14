@@ -18,11 +18,12 @@ from il_rewrite.core.equivalence import verify_rule
 from il_rewrite.core.errors import ParseError, RuleError
 from il_rewrite.core.expr import Expr
 from il_rewrite.core.lexer import tokenize
+from il_rewrite.core.limits import MAX_RULE_WIDTHS
 from il_rewrite.core.matcher import match
 from il_rewrite.core.pattern import parse_expr, parse_pattern, parse_rule_parts
 from il_rewrite.core.rewriter import RewriteEngine, RewriteRule, parse_rule
 from il_rewrite.core.rule_packs import PACK_NAMES, PACKS, load_packs
-from il_rewrite.core.ruleset import RuleSet, parse_rules
+from il_rewrite.core.ruleset import RuleSet, build_rule_set, parse_rules
 
 ITERATIONS = 2500
 ALPHABET = "abcxyz?_ 019#`\"\\:;{}[]()<>=!~^&|+-*/%@.,s u\n\t\x00é\ud800"
@@ -224,6 +225,60 @@ def test_equivalence_checker_never_fails():
         result = verify_rule(rule, rng.choice((1, 8, 13, 32, 64)), samples=rng.choice((1, 20, 300)), seed=rng.randrange(100))
         assert isinstance(result.equivalent, bool)
         checked += 1
+
+
+#: Rules with a constant wildcard ?a, which where clauses may test.
+WHERE_BASES = ["h: ?a:const + ?y => ?y + ?a", "k: (?x ^ ?a:const) ^ ?a => ?x", "m: ?x & ?a:const => ?x & ?a",
+               "s: (?x << ?a:const) u>> ?a => ?x & (-1 u>> ?a)", "n: ?x * ?a:const{ne 0} => ?a * ?x"]
+#: Conditions on ?a (the first seven are valid), then ones that refer to unbound or non-constant wildcards.
+GUARDS = ["(?a & 1) == 2", "?a != 0", "?a u< 8", "(?a ^ 0x55) != 1", "?a s> -1", "1", "(?a * ?a) == 0x10000",
+          "?a + ?a == W", "?x == ?a", "?c == 3", "?y != 0"]
+
+
+def _width_list(rng: random.Random) -> str:
+    if rng.random() < 0.5:  # plausible: a few common or small widths
+        widths = [rng.choice((8, 16, 32, 64, rng.randrange(1, 129))) for _ in range(rng.randrange(1, 20))]
+    else:  # hostile: long lists, out of range, huge literals
+        choices = [lambda: rng.randrange(1, 1100), lambda: 0, lambda: 1 << 70, lambda: rng.randrange(1, 1025)]
+        widths = [rng.choice(choices)() for _ in range(rng.randrange(1, 60))]
+    return ", ".join(str(width) for width in widths)
+
+
+def _inflated(rng: random.Random) -> str:
+    """A valid rule with a long where clause and a long '@' list (often out of range or too long), sometimes mutated."""
+    if rng.random() < 0.6:
+        text = rng.choice(WHERE_BASES)
+        text += " where " + ", ".join(rng.choice(GUARDS[:8] if rng.random() < 0.8 else GUARDS)
+                                      for _ in range(rng.randrange(1, 20)))
+    else:
+        text = rng.choice(VALID_RULES).split(" @ ")[0]
+    if rng.random() < 0.8:
+        text += " @ " + _width_list(rng)
+    return _mutate(rng, text) if rng.random() < 0.3 else text
+
+
+def test_inflated_width_lists_and_where_clauses():
+    """Hostile rule texts parse or raise ParseError, and building a rule set from them stays bounded and total."""
+    rng = random.Random(42)
+    texts = [_inflated(rng) for _ in range(ITERATIONS)]
+    parsed = 0
+    for text in texts:
+        rule = _parse(parse_rule, text)
+        if rule is not None:
+            parsed += 1
+            assert rule.widths is None or len(rule.widths) <= MAX_RULE_WIDTHS
+            assert parse_rule(rule.text) == rule
+    assert parsed > 100
+    for start in range(0, len(texts), 50):
+        batch = texts[start:start + 50]
+        polls = []
+        limit = rng.randrange(1, 300)
+        should_stop = (lambda: polls.append(1) or len(polls) >= limit) if rng.random() < 0.5 else None
+        rule_set = build_rule_set([], batch, samples=100, work_limit=20_000, should_stop=should_stop)
+        counted = sum(1 for text in batch if text.strip() and not text.strip().startswith("#"))
+        assert len(rule_set.entries) + len(rule_set.issues) + rule_set.duplicates == counted
+        assert all(entry.verified for entry in rule_set.entries)  # an unverified rule is never used
+        assert rule_set.interrupted == (should_stop is not None and len(polls) >= limit)
 
 
 def test_harness_lets_other_errors_through():

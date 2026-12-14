@@ -109,7 +109,7 @@ def test_descriptions(manifest):
 def test_version(manifest):
     from il_rewrite import __version__
 
-    assert manifest["version"] == "1.0.1" == __version__
+    assert manifest["version"] == "1.0.2" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 

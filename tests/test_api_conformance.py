@@ -98,6 +98,7 @@ SIGNATURES = [
     ("settings.py", "Settings", "contains", ["key"]),
     ("settings.py", "Settings", "get_bool", ["key", "resource"]),
     ("settings.py", "Settings", "get_integer", ["key", "resource"]),
+    ("settings.py", "Settings", "get_integer_with_scope", ["key", "resource", "scope"]),
     ("settings.py", "Settings", "get_string", ["key", "resource"]),
     ("settings.py", "Settings", "get_string_list", ["key", "resource"]),
     ("settings.py", "Settings", "set_bool", ["key", "value", "resource", "scope"]),

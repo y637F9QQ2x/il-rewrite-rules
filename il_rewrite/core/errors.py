@@ -17,6 +17,7 @@ __all__ = [
     "RuleError",
     "EvalError",
     "ConfigError",
+    "VerificationStoppedError",
 ]
 
 
@@ -76,3 +77,16 @@ class EvalError(IlRewriteError, ArithmeticError):
 
 class ConfigError(IlRewriteError, ValueError):
     """An argument or configuration value is out of range."""
+
+
+class VerificationStoppedError(IlRewriteError):
+    """A rule check stopped before it finished, so it has no verdict.
+
+    ``cancelled`` is ``True`` when the caller's stop signal fired (checking
+    again later may finish) and ``False`` when the work budget ran out (the
+    same check would run out again).
+    """
+
+    def __init__(self, message: str, cancelled: bool = True) -> None:
+        self.cancelled = bool(cancelled)
+        super().__init__(str(message))

@@ -77,6 +77,7 @@ from .limits import (
     MAX_PARSE_DEPTH,
     MAX_PATTERN_NODES,
     MAX_RULE_NAME,
+    MAX_RULE_WIDTHS,
     MAX_WIDTH,
     MAX_WILDCARD_NAME,
 )
@@ -677,6 +678,8 @@ class _Parser:
                 raise self.fail(f"rule width must be between 1 and {MAX_WIDTH} bits", token)
             if token.value not in widths:
                 widths.append(token.value)
+                if len(widths) > MAX_RULE_WIDTHS:
+                    raise self.fail(f"a rule may list at most {MAX_RULE_WIDTHS} widths", token)
             if not self.at(","):
                 break
             self.advance()

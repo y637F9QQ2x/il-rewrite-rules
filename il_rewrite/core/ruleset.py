@@ -15,12 +15,12 @@ reads back to equal rules.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .equivalence import DEFAULT_WIDTHS, EquivalenceResult, Prover, verify_rule_widths
-from .errors import ConfigError, ParseError
+from .equivalence import DEFAULT_WIDTHS, EquivalenceResult, Prover, VerifyBudget, verify_rule
+from .errors import ConfigError, ParseError, VerificationStoppedError
 from .guard import RuleGuard
-from .limits import MAX_RULES, MAX_RULES_TEXT, MAX_TEXT_LENGTH
+from .limits import MAX_RULES, MAX_RULES_TEXT, MAX_TEXT_LENGTH, MAX_VERIFY_WORK, MAX_WIDTH
 from .pattern import is_valid_rule_name
 from .rewriter import RewriteRule, parse_rule
 from .rule_packs import pack_rules
@@ -84,6 +84,10 @@ class RuleSet:
     issues: Tuple[RuleIssue, ...] = ()
     #: User or file rules skipped because an identical rule (same name and text) was already active.
     duplicates: int = 0
+    #: Verification stopped early (stop signal or work budget): some rules were not verified and are not used.
+    incomplete: bool = False
+    #: It was the stop signal that ended verification, so building the set again may verify more rules.
+    interrupted: bool = False
 
     @property
     def rules(self) -> Tuple[RewriteRule, ...]:
@@ -209,18 +213,37 @@ def build_rule_set(
     seed: int = 0,
     widths: Sequence[int] = DEFAULT_WIDTHS,
     prover: Optional[Prover] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
+    work_limit: Optional[int] = None,
 ) -> RuleSet:
     """Assemble the active rules: bundled packs first, then user rules, then file rules.
 
     User and file rules are checked with the equivalence checker when
-    ``verify`` is true (at their own widths, else at ``widths``); rules that
-    fail are dropped and reported.  Bundled rules are trusted (the test
-    suite verifies them).  ``prover`` is an optional decision procedure
-    for the checks (see :func:`~.equivalence.verify_rule`).  A later rule whose name is already taken is
-    dropped and reported, unless it is identical to the active rule (an
-    exported rules file loaded back), in which case it is skipped silently
-    and counted in :attr:`RuleSet.duplicates`.
+    ``verify`` is true (at their own widths, else at ``widths``, one width
+    after the other up to the first that fails); rules that fail are
+    dropped and reported.  Bundled rules are trusted (the test suite
+    verifies them).  ``prover`` is an optional decision procedure for the
+    checks (see :func:`~.equivalence.verify_rule`).  A later rule whose
+    name is already taken is dropped and reported, unless it is identical
+    to the active rule (an exported rules file loaded back), in which case
+    it is skipped silently and counted in :attr:`RuleSet.duplicates`.
+
+    Verification is bounded: the checks of one call share a budget of
+    ``work_limit`` steps (default :data:`~.limits.MAX_VERIFY_WORK`, see
+    :class:`~.equivalence.VerifyBudget`), and ``should_stop``, a callable,
+    is polled while they run.  When either ends verification, the rule
+    being checked and every rule after it are reported as not verified and
+    left out (an unverified rule is never used), and the set is marked
+    :attr:`RuleSet.incomplete` (and :attr:`RuleSet.interrupted` when the
+    stop signal ended it).  ``progress``, when given, is called with
+    ``(number, total)`` before each user or file rule is verified.
     """
+    if should_stop is not None and not callable(should_stop):
+        raise ConfigError("should_stop must be callable")
+    if progress is not None and not callable(progress):
+        raise ConfigError("progress must be callable")
+    budget = VerifyBudget(MAX_VERIFY_WORK if work_limit is None else work_limit)
     entries: List[RuleEntry] = []
     issues: List[RuleIssue] = []
     names: Dict[str, str] = {}
@@ -245,7 +268,8 @@ def build_rule_set(
         from_file = parse_rules(file_text, "file", prefix="file")
         issues.extend(from_file.issues)
         candidates.extend(from_file.entries)
-    for entry in candidates:
+    stopped: Optional[VerificationStoppedError] = None
+    for number, entry in enumerate(candidates, 1):
         rule = entry.rule
         if rule.name in names:
             if active.get(rule.name) == rule:
@@ -255,7 +279,18 @@ def build_rule_set(
             continue
         verification: Tuple[Tuple[int, EquivalenceResult], ...] = ()
         if verify:
-            results = verify_rule_widths(rule, rule.widths or tuple(widths), samples, seed, prover=prover)
+            results: Dict[int, EquivalenceResult] = {}
+            if stopped is None:
+                if progress is not None:
+                    progress(number, len(candidates))
+                try:
+                    results = _verify_until_failure(rule, rule.widths or tuple(widths), samples, seed, prover,
+                                                    should_stop, budget)
+                except VerificationStoppedError as exc:
+                    stopped = exc
+            if stopped is not None:
+                issues.append(RuleIssue(entry.source, entry.line, f"not verified: {stopped}", _snippet(rule.text)))
+                continue
             failed = [result for result in results.values() if not result.equivalent]
             if failed:
                 issues.append(RuleIssue(entry.source, entry.line, f"rejected: {failed[0].describe()}", _snippet(rule.text)))
@@ -264,7 +299,35 @@ def build_rule_set(
         names[rule.name] = f"{entry.source} line {entry.line}"
         active[rule.name] = rule
         entries.append(RuleEntry(rule, entry.source, entry.line, verify, verification))
-    return RuleSet(tuple(entries), tuple(issues), duplicates)
+    return RuleSet(tuple(entries), tuple(issues), duplicates, stopped is not None,
+                   stopped is not None and stopped.cancelled)
+
+
+def _verify_until_failure(
+    rule: RewriteRule,
+    widths: Iterable[int],
+    samples: int,
+    seed: int,
+    prover: Optional[Prover],
+    should_stop: Optional[Callable[[], bool]],
+    budget: VerifyBudget,
+) -> Dict[int, EquivalenceResult]:
+    """Results width by width, in order, up to and including the first width at which ``rule`` fails.
+
+    A failing rule is rejected with its first failure either way, so the
+    widths after it are not checked.
+    """
+    chosen = tuple(widths)
+    for width in chosen:
+        if isinstance(width, bool) or not isinstance(width, int) or not 1 <= width <= MAX_WIDTH:
+            raise ConfigError(f"width must be an integer between 1 and {MAX_WIDTH}")
+    results: Dict[int, EquivalenceResult] = {}
+    for width in chosen:
+        result = verify_rule(rule, width, samples, seed, prover=prover, should_stop=should_stop, budget=budget)
+        results[width] = result
+        if not result.equivalent:
+            break
+    return results
 
 
 def make_guard(rule_set: RuleSet, samples: int = 2000, seed: int = 0, prover: Optional[Prover] = None) -> RuleGuard:

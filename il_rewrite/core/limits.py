@@ -40,6 +40,8 @@ __all__ = [
     "DEFAULT_MAX_FIRES",
     "MAX_ITERATIONS",
     "MAX_SAMPLES",
+    "MAX_RULE_WIDTHS",
+    "MAX_VERIFY_WORK",
     "MAX_LEDGER_SITES",
     "MAX_COMMENT_LENGTH",
 ]
@@ -104,6 +106,14 @@ DEFAULT_MAX_FIRES = 32
 MAX_ITERATIONS = 10_000
 #: Most samples one equivalence check may draw.
 MAX_SAMPLES = 1_000_000
+#: Most widths one rule may list after ``@`` (each one is verified separately).
+MAX_RULE_WIDTHS = 16
+#: Check steps (sample draws and evaluations of both sides of a rule) one ``build_rule_set`` call may spend
+#: verifying user and file rules when the caller passes no ``work_limit``; the rules it cannot verify within
+#: the budget are not used.  It is sized for the default 2000 samples: all bundled rules together, loaded as
+#: user rules, take about a third of it.  A caller that verifies with more samples passes a proportionally
+#: larger ``work_limit`` (the plugin does, see ``il_rewrite.plugin.verify_work_limit``).
+MAX_VERIFY_WORK = 8_000_000
 #: Most annotation sites remembered per binary view.
 MAX_LEDGER_SITES = 200_000
 #: Longest comment the annotator writes or rewrites.

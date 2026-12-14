@@ -538,18 +538,23 @@ class Settings:
         aliases = Settings.schema.get(key, {}).get("aliases", [])
         return [key] + [alias for alias in aliases if isinstance(alias, str) and alias != key]
 
-    def _get(self, key: str, resource: Any = None) -> Any:
+    def _get_with_scope(self, key: str, resource: Any = None) -> Tuple[Any, SettingsScope]:
+        """The value of ``key`` and the scope it came from, as the core resolves it in auto scope."""
         names = self._names(key)
         if resource is not None:
             for name in names:
                 if (id(resource), name) in Settings.resource_values:
-                    return copy.deepcopy(Settings.resource_values[(id(resource), name)])
+                    return (copy.deepcopy(Settings.resource_values[(id(resource), name)]),
+                            SettingsScope.SettingsResourceScope)
         for name in names:
             if name in Settings.values:
-                return copy.deepcopy(Settings.values[name])
+                return copy.deepcopy(Settings.values[name]), SettingsScope.SettingsUserScope
         if key in Settings.schema:
-            return copy.deepcopy(Settings.schema[key].get("default"))
-        return None
+            return copy.deepcopy(Settings.schema[key].get("default")), SettingsScope.SettingsDefaultScope
+        return None, SettingsScope.SettingsInvalidScope
+
+    def _get(self, key: str, resource: Any = None) -> Any:
+        return self._get_with_scope(key, resource)[0]
 
     def get_bool(self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> bool:
         return bool(self._get(key, resource) or False)
@@ -559,6 +564,11 @@ class Settings:
 
     def get_integer(self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> int:
         return int(self._get(key, resource) or 0)
+
+    def get_integer_with_scope(self, key: str, resource: Any = None,
+                               scope: Any = SettingsScope.SettingsAutoScope) -> Tuple[int, SettingsScope]:
+        value, found = self._get_with_scope(key, resource)
+        return int(value or 0), found
 
     def get_string(self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> str:
         value = self._get(key, resource)
