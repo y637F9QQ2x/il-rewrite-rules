@@ -57,7 +57,7 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .canonical import NARROW_RULE_NAME, flatten, has_low_part, is_comparison, is_consistent, narrow, pattern_variants
 from .errors import ConfigError, EvalError, ExprError, ParseError, PatternError, RuleError
@@ -605,8 +605,9 @@ class RewriteResult:
     """Outcome of :meth:`RewriteEngine.simplify`.
 
     ``reason`` is ``"fixpoint"`` (no rule applies anywhere), ``"max_fires"``
-    (a non-shrinking rule reached its fire limit), ``"max_steps"`` or
-    ``"max_iterations"``.
+    (a non-shrinking rule reached its fire limit), ``"max_steps"``,
+    ``"max_iterations"`` or ``"stopped"`` (the caller's stop signal fired;
+    ``expr`` holds the rewrites made until then).
     """
 
     original: Expr
@@ -666,10 +667,24 @@ def fold_constant(node: Expr, strict: bool = False) -> Optional[Const]:
     return None
 
 
-class _Run:
-    __slots__ = ("fires", "steps", "trace", "normal", "changed", "steps_exhausted", "fire_limited", "budget_exhausted")
+class _StoppableGuard:
+    """Hands the caller's stop signal of one :meth:`RewriteEngine.simplify` call to a guard that accepts it."""
 
-    def __init__(self, rule_count: int) -> None:
+    __slots__ = ("guard", "should_stop")
+
+    def __init__(self, guard: Any, should_stop: Callable[[], bool]) -> None:
+        self.guard = guard
+        self.should_stop = should_stop
+
+    def allows(self, rule: "RewriteRule", variant: int, width: int, slots: Sequence[int]) -> bool:
+        return bool(self.guard.allows(rule, variant, width, slots, should_stop=self.should_stop))
+
+
+class _Run:
+    __slots__ = ("fires", "steps", "trace", "normal", "changed", "steps_exhausted", "fire_limited", "budget_exhausted",
+                 "should_stop", "stopped", "guard")
+
+    def __init__(self, rule_count: int, guard: Any = None, should_stop: Optional[Callable[[], bool]] = None) -> None:
         self.fires = [0] * rule_count
         self.steps = 0
         self.trace: List[RewriteStep] = []
@@ -678,6 +693,17 @@ class _Run:
         self.steps_exhausted = False
         self.fire_limited = False
         self.budget_exhausted = 0
+        self.should_stop = should_stop
+        self.stopped = False
+        if guard is not None and should_stop is not None and getattr(guard, "accepts_should_stop", False):
+            guard = _StoppableGuard(guard, should_stop)
+        self.guard = guard
+
+    def halted(self) -> bool:
+        """Whether the caller's stop signal fired (polled before every match attempt)."""
+        if not self.stopped and self.should_stop is not None and self.should_stop():
+            self.stopped = True
+        return self.stopped
 
 
 def _check_positive(value: Any, what: str, upper: int) -> int:
@@ -775,16 +801,25 @@ class RewriteEngine:
         """The simplified expression (see :meth:`simplify`)."""
         return self.simplify(expr, max_iterations).expr
 
-    def simplify(self, expr: Expr, max_iterations: int = 100) -> RewriteResult:
-        """Rewrite ``expr`` until no rule applies or a limit is reached."""
+    def simplify(self, expr: Expr, max_iterations: int = 100,
+                 should_stop: Optional[Callable[[], bool]] = None) -> RewriteResult:
+        """Rewrite ``expr`` until no rule applies or a limit is reached.
+
+        ``should_stop`` (a callable, for example a task's cancel flag) is
+        polled before every match attempt and handed to a guard that accepts
+        it; once it returns true the rewrites made so far are returned with
+        reason ``"stopped"``.
+        """
         if not isinstance(expr, Expr):
             raise ExprError(f"cannot simplify {type(expr).__name__}")
         max_iterations = _check_positive(max_iterations, "max_iterations", MAX_ITERATIONS)
-        result = self._simplify(expr, max_iterations)
-        if self.narrow and has_low_part(expr):
+        if should_stop is not None and not callable(should_stop):
+            raise ConfigError("should_stop must be callable")
+        result = self._simplify(expr, max_iterations, should_stop)
+        if self.narrow and result.reason != "stopped" and has_low_part(expr):
             narrowed = narrow(expr)
             if narrowed != expr:
-                alternative = self._simplify(narrowed, max_iterations)
+                alternative = self._simplify(narrowed, max_iterations, should_stop)
                 if alternative.expr.node_count < result.expr.node_count:
                     steps = (RewriteStep(NARROW_RULE_NAME, expr, narrowed),) + alternative.steps
                     result = RewriteResult(
@@ -793,8 +828,9 @@ class RewriteEngine:
                     )
         return result
 
-    def _simplify(self, expr: Expr, max_iterations: int) -> RewriteResult:
-        run = _Run(len(self.rules))
+    def _simplify(self, expr: Expr, max_iterations: int,
+                  should_stop: Optional[Callable[[], bool]] = None) -> RewriteResult:
+        run = _Run(len(self.rules), self.guard, should_stop)
         current = expr
         iterations = 0
         reason = "max_iterations"
@@ -802,6 +838,9 @@ class RewriteEngine:
             iterations += 1
             run.changed = False
             current = self._round(current, run, 0)
+            if run.stopped:
+                reason = "stopped"
+                break
             if run.steps_exhausted:
                 reason = "max_steps"
                 break
@@ -828,15 +867,24 @@ class RewriteEngine:
                     return node
         rewritten = self._rewrite_here(node, run)
         if rewritten is None:
-            if settled:
+            if settled and not run.stopped:
                 run.normal.add(node)
             return node
+        try:
+            adapted = _adapt(node, rewritten, context)
+        except ExprError:
+            # The replacement cannot take its consumer's width within the size limits: keep the old node.
+            run.trace.pop()
+            run.fire_limited = True
+            return node
         run.changed = True
-        return _adapt(node, rewritten, context)
+        return adapted
 
     def _rewrite_here(self, node: Expr, run: _Run) -> Optional[Expr]:
         if run.steps >= self.max_steps:
             run.steps_exhausted = True
+            return None
+        if run.halted():
             return None
         if self.fold_constants:
             folded = fold_constant(node)
@@ -859,7 +907,7 @@ class RewriteEngine:
         if not rule.shrinking and run.fires[position] >= self.max_fires:
             run.fire_limited = True
             return None
-        found, exhausted = rule.rewrite(node, self.commutative, self.match_steps, self.guard)
+        found, exhausted = rule.rewrite(node, self.commutative, self.match_steps, run.guard)
         if exhausted:
             run.budget_exhausted += 1
         if found is None or found.result == node:
@@ -880,20 +928,31 @@ class RewriteEngine:
                 if size >= count:
                     continue
                 for chosen in itertools.islice(itertools.combinations(range(count), size), _MAX_SUBCHAINS):
-                    picked = [operands[i] for i in chosen]
-                    sub = picked[0]
-                    for item in picked[1:]:
-                        sub = BinOp(op, sub, item, width)
                     if run.steps >= self.max_steps:
                         run.steps_exhausted = True
                         return None
+                    if run.halted():
+                        return None
+                    picked = [operands[i] for i in chosen]
+                    try:
+                        sub = picked[0]
+                        for item in picked[1:]:
+                            sub = BinOp(op, sub, item, width)
+                    except ExprError:
+                        continue  # this grouping would be too deep or too large
                     result = self._try(position, sub, run)
                     if result is None:
                         continue
                     rest = [operands[i] for i in range(count) if i not in chosen]
-                    new = result
-                    for item in rest:
-                        new = BinOp(op, new, item, width)
+                    try:
+                        new = result
+                        for item in rest:
+                            new = BinOp(op, new, item, width)
+                    except ExprError:
+                        # Re-associated, the chain would pass a size limit: skip this sub-chain rewrite.
+                        run.fires[position] -= 1
+                        run.steps -= 1
+                        continue
                     run.trace.append(RewriteStep(rule.name, node, new))
                     return new
         return None

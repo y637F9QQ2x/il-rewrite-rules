@@ -557,6 +557,14 @@ class TestHlil:
             analysis = adapter.analyze_function(bv.add_function(0, "f", hlil=hlil), ENGINE, level="hlil")
             assert analysis.no_il and analysis.findings == []
 
+    def test_the_node_limit_marks_the_analysis_as_truncated(self, monkeypatch):
+        bv = bn.BinaryView(b"\x00" * 0x10, start=0x2000)
+        func = bv.add_function(0x2000, "h", hlil=self.make())
+        assert adapter.analyze_function(func, ENGINE, level="hlil").truncated is False
+        monkeypatch.setattr(adapter, "_MAX_HLIL_NODES", 1)
+        analysis = adapter.analyze_function(func, ENGINE, level="hlil")
+        assert analysis.truncated and not analysis.cancelled  # partial, and the report says so
+
     def test_cancellation(self):
         bv = bn.BinaryView(b"\x00" * 0x10, start=0x2000)
         func = bv.add_function(0x2000, "h", hlil=self.make())

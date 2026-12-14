@@ -290,6 +290,38 @@ class TestOtherCommands:
         assert "Verification pass" in bv.reports[0][1] and "`p & q`" in bv.reports[0][1]
         assert bv.functions[0].comments == {} and METADATA_KEY not in bv.metadata
 
+    def test_test_rule_nested_tasks_show_no_cancel_of_their_own(self, plugin_env):
+        bn.queue_response("text_line", "t1: (?x | ?y) - (?x ^ ?y) => ?x & ?y")
+        task = plugin_env.cmd_test_rule(make_view([("assign", "r", "(p | q) - (p ^ q)")]))
+        assert task.can_cancel  # the parent's Cancel stops both parts
+        assert task.verify.can_cancel is False and task.simplify.can_cancel is False
+
+    def test_the_ledger_is_saved_in_the_same_undo_group_as_the_comments(self, plugin_env, monkeypatch):
+        import contextlib
+
+        bv = make_view([("assign", "r", "a ^ a")])
+        state = {"open": False, "saved_inside": [], "saved": []}
+        original = bv.undoable_transaction
+
+        @contextlib.contextmanager
+        def tracked():
+            with original():
+                state["open"] = True
+                try:
+                    yield
+                finally:
+                    state["open"] = False
+
+        def store(key, md, flags=None, isAuto=None):
+            state["saved"].append(key)
+            state["saved_inside"].append(state["open"])
+            bv.metadata[key] = json.loads(json.dumps(md))
+
+        monkeypatch.setattr(bv, "undoable_transaction", tracked)
+        monkeypatch.setattr(bv, "store_metadata", store)
+        plugin_env.cmd_find_function(bv, bv.functions[0])
+        assert METADATA_KEY in state["saved"] and all(state["saved_inside"])
+
     @pytest.mark.parametrize("answer", [None, b"", "   ", 5])
     def test_test_rule_without_input(self, plugin_env, answer):
         if answer is not None:
@@ -756,6 +788,15 @@ class TestVerificationBudget:
         assert plugin_env.read_config(bv)[0].samples == 500
         settings.set_integer("il_rewrite.verifySamples", 2000, bv)  # at the cap: kept, no warning
         assert plugin_env.read_config(bv) == (dataclasses.replace(config, samples=2000), ())
+
+    def test_a_shared_project_cannot_raise_the_sample_count(self, plugin_env, monkeypatch):
+        def project_scope(self, key, resource=None, scope=None):
+            return 100_000, bn.SettingsScope.SettingsProjectScope
+
+        monkeypatch.setattr(bn.Settings, "get_integer_with_scope", project_scope)
+        config, warnings = plugin_env.read_config(make_view())
+        assert config.samples == 2000
+        assert warnings == ("verifySamples: this project sets 100000, but a project may set at most 2000; using 2000",)
 
     def test_an_unreadable_sample_count_falls_back_to_the_default(self, plugin_env, monkeypatch):
         def broken(self, key, resource=None, scope=None):

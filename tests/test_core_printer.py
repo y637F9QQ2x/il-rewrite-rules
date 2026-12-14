@@ -162,3 +162,17 @@ def test_rule_round_trip_fuzz():
         assert parse_rule(rule.text) == rule, rule.text
         built += 1
     assert built > 1000
+
+
+def test_a_variable_named_w_round_trips_through_rule_text():
+    from il_rewrite.core.ruleset import format_rules, parse_rules
+
+    rule = parse_rule("u: ?x ^ `W` => `W` ^ ?x")
+    assert rule.text == "u: ?x ^ `W` => `W` ^ ?x"
+    reloaded = parse_rules(format_rules([rule]))
+    assert reloaded.issues == () and [entry.rule for entry in reloaded.entries] == [rule]
+    only_in_replacement = parse_rule("v: ?x - ?x => `W`")
+    again = parse_rules(format_rules([only_in_replacement]))
+    assert [entry.rule for entry in again.entries] == [only_in_replacement]  # not the width reference W
+    assert format_expr(Var("W", 32)) == "W"  # display text is unchanged
+    assert parse_expr(format_expr(Var("W", 32), widths=True)) == Var("W", 32)

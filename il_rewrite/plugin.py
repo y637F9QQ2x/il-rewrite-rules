@@ -243,8 +243,10 @@ def _capped_integer(settings: Any, key: str, short: str, view: Any, notes: List[
     """The integer setting ``key``, lowered to its cap in :data:`_RESOURCE_CAPS` when the database sets it."""
     value, scope = settings.get_integer_with_scope(key, view)
     cap = _RESOURCE_CAPS[short]
-    if scope == SettingsScope.SettingsResourceScope and value > cap:
-        notes.append(f"{short}: this database sets {value}, but a database may set at most {cap}; using {cap}")
+    # A shared project's settings are as untrusted as a database's (see _USER_SCOPE_ONLY).
+    where = {SettingsScope.SettingsResourceScope: "database", SettingsScope.SettingsProjectScope: "project"}.get(scope)
+    if where is not None and value > cap:
+        notes.append(f"{short}: this {where} sets {value}, but a {where} may set at most {cap}; using {cap}")
         return cap
     return value
 
@@ -566,7 +568,8 @@ class SimplifyTask(BackgroundTaskThread):
     def __init__(self, bv: Any, functions: Optional[Sequence[Any]] = None, title: str = TITLE,
                  engine: Optional[RewriteEngine] = None, annotate: Optional[bool] = None,
                  level: Optional[str] = None, report: bool = True, parent: Any = None) -> None:
-        super().__init__(f"{TITLE}: starting", True)
+        # A task nested in Test a Rule follows its parent's Cancel, so it shows no Cancel of its own.
+        super().__init__(f"{TITLE}: starting", parent is None)
         self.parent = parent
         self.bv = bv
         self.functions = None if functions is None else list(functions)
@@ -649,10 +652,11 @@ class SimplifyTask(BackgroundTaskThread):
                 # A newer version of the plugin owns the comments: report only, and leave its ledger alone.
                 notes.append(f"comments not written: {adapter.NEWER_LEDGER_MESSAGE}")
             else:
+                # The ledger is saved in the same undo group as the comments it lists (as Remove does).
                 with self.bv.undoable_transaction():
                     for analysis in analyses:
                         self.annotated += adapter.annotate_function(analysis.function, analysis.findings, ledger)
-                adapter.save_ledger(self.bv, ledger)
+                    adapter.save_ledger(self.bv, ledger)
         self.findings = [finding for analysis in analyses for finding in analysis.findings]
         starts = [adapter.function_start(analysis.function) for analysis in analyses]
         context = _context(
@@ -675,7 +679,7 @@ class VerifyTask(BackgroundTaskThread):
 
     def __init__(self, bv: Any, rules: Optional[Sequence[RewriteRule]] = None, title: str = f"{TITLE}: rule verification",
                  report: bool = True, parent: Any = None) -> None:
-        super().__init__(f"{TITLE}: verifying rules", True)
+        super().__init__(f"{TITLE}: verifying rules", parent is None)  # nested: see SimplifyTask
         self.parent = parent
         self.bv = bv
         self.rules = None if rules is None else list(rules)

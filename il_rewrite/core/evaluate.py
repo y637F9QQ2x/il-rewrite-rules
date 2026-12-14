@@ -63,7 +63,8 @@ Evaluator = Callable[["EvalEnv"], Value]
 class EvalEnv:
     """Symbol values and memoised uninterpreted functions for one evaluation."""
 
-    __slots__ = ("values", "width", "rng", "memory", "calls", "opaque", "phi_choice", "shift_mode", "salt")
+    __slots__ = ("values", "width", "rng", "memory", "calls", "opaque", "phi_choice", "shift_mode", "salt",
+                 "drawn")
 
     def __init__(
         self,
@@ -87,6 +88,8 @@ class EvalEnv:
         self.memory: Dict[Tuple[int, int], int] = {}
         self.calls: Dict[Tuple[Any, ...], int] = {}
         self.opaque: Dict[Tuple[str, str], int] = {}
+        #: Random bits drawn for memoised uninterpreted values read wider than ``width``.
+        self.drawn: Dict[Tuple[str, Any], int] = {}
         self.phi_choice = phi_choice
         self.shift_mode = shift_mode
         #: When set, uninterpreted results (and missing symbols) are derived from it instead of ``rng``.
@@ -98,44 +101,60 @@ class EvalEnv:
         self.memory.clear()
         self.calls.clear()
         self.opaque.clear()
+        self.drawn.clear()
         self.phi_choice = phi_choice
         self.salt = salt
 
-    def _draw(self, what: str) -> int:
+    def _draw(self, what: str, bits: int = 0) -> int:
+        bits = max(self.width, bits)
         if self.salt is not None:
-            return random.Random(f"il-rewrite-uninterpreted:{self.salt}:{what}").getrandbits(self.width)
+            return random.Random(f"il-rewrite-uninterpreted:{self.salt}:{what}").getrandbits(bits)
         if self.rng is None:
             raise EvalError(f"no value for {what}")
-        return self.rng.getrandbits(self.width)
+        return self.rng.getrandbits(bits)
+
+    def _uninterpreted(self, memo: Dict[Any, int], kind: str, key: Any, bits: int, what: Callable[[], str]) -> int:
+        """The memoised value of ``key``, with at least ``max(width, bits)`` random bits.
+
+        An uninterpreted value (a load, call or opaque node) can be read wider
+        than the root width (``low.d([a].q u>> 32)`` checked at 32 bits), so
+        it gets every bit its reads can see.  A wider read than the first
+        draws the missing high bits; the low bits, which narrower reads saw,
+        stay as they were.  ``what`` describes the value (called only to draw).
+        """
+        bits = max(self.width, bits)
+        value = memo.get(key)
+        if value is None:
+            value = self._draw(what(), bits)
+        else:
+            drawn = self.drawn.get((kind, key), self.width)
+            if drawn >= bits:
+                return value
+            value |= self._draw(f"{what()} above bit {drawn}", bits - drawn) << drawn
+        memo[key] = value
+        if bits > self.width:
+            self.drawn[(kind, key)] = bits
+        return value
 
     def fresh(self, key: str) -> int:
         value = self._draw(key)
         self.values[key] = value
         return value
 
-    def load(self, addr: int, size: int) -> int:
-        key = (addr, size)
-        value = self.memory.get(key)
-        if value is None:
-            value = self._draw(f"memory at {addr:#x} ({size} bytes)")
-            self.memory[key] = value
-        return value
+    def load(self, addr: int, size: int, bits: int = 0) -> int:
+        """Value of memory; ``bits`` is the width it is read at (default: the load's own size)."""
+        return self._uninterpreted(self.memory, "memory", (addr, size), bits or size * 8,
+                                   lambda: f"memory at {addr:#x} ({size} bytes)")
 
-    def call(self, target: int, args: Tuple[Any, ...]) -> int:
-        key = (target,) + args
-        value = self.calls.get(key)
-        if value is None:
-            value = self._draw(f"call of {target:#x} with {args!r}")
-            self.calls[key] = value
-        return value
+    def call(self, target: int, args: Tuple[Any, ...], bits: int = 0) -> int:
+        """Result of a call; ``bits`` is the width it is read at (at least the root width is drawn)."""
+        return self._uninterpreted(self.calls, "call", (target,) + args, bits,
+                                   lambda: f"call of {target:#x} with {args!r}")
 
-    def opaque_value(self, text: str, tag: str) -> int:
-        key = (text, tag)
-        value = self.opaque.get(key)
-        if value is None:
-            value = self._draw(f"opaque {text!r} tagged {tag!r}")
-            self.opaque[key] = value
-        return value
+    def opaque_value(self, text: str, tag: str, bits: int = 0) -> int:
+        """Value of an opaque node; ``bits`` is the width it is read at (at least the root width is drawn)."""
+        return self._uninterpreted(self.opaque, "opaque", (text, tag), bits,
+                                   lambda: f"opaque {text!r} tagged {tag!r}")
 
 
 def _signed(value: int, width: int) -> int:
@@ -295,8 +314,9 @@ def _compile(node: Expr, ctx: int, base: int) -> Evaluator:
     if isinstance(node, Load):
         addr = _compile(node.addr, base, base)
         size = node.size
-        load_mask = (1 << (size * 8 or ctx)) - 1
-        return lambda env: env.load(addr(env), size) & load_mask  # type: ignore[arg-type]
+        load_width = size * 8 or ctx
+        load_mask = (1 << load_width) - 1
+        return lambda env: env.load(addr(env), size, load_width) & load_mask  # type: ignore[arg-type]
     if isinstance(node, Store):
         addr = _compile(node.addr, base, base)
         stored = _compile(node.value, node.size * 8 or base, base)
@@ -306,15 +326,16 @@ def _compile(node: Expr, ctx: int, base: int) -> Evaluator:
         target = _compile(node.target, base, base)
         args = tuple(_compile(arg, base, base) for arg in node.args)
         call_mask = (1 << ctx) - 1
-        return lambda env: env.call(target(env), tuple(arg(env) for arg in args)) & call_mask  # type: ignore[arg-type]
+        return lambda env: env.call(target(env), tuple(arg(env) for arg in args), ctx) & call_mask  # type: ignore[arg-type]
     if isinstance(node, Phi):
         sources = tuple(_compile(item, node.width or ctx, base) for item in node.vars)
         count = len(sources)
         return lambda env: sources[env.phi_choice % count](env)
     if isinstance(node, Opaque):
         text, tag = node.text, node.tag
-        opaque_mask = (1 << (node.width or ctx)) - 1
-        return lambda env: env.opaque_value(text, tag) & opaque_mask
+        opaque_width = node.width or ctx
+        opaque_mask = (1 << opaque_width) - 1
+        return lambda env: env.opaque_value(text, tag, opaque_width) & opaque_mask
     raise EvalError(f"cannot evaluate {type(node).__name__}")
 
 

@@ -271,3 +271,40 @@ class TestUninterpreted:
         assert effective_width(WildExpr("x"), 32) == 32
         assert effective_width(Var("a", 8), 32) == 8
         assert effective_width(Call(Var("f")), 32) == 32
+
+
+class TestWideUninterpretedValues:
+    """A load, call or opaque value can be read wider than the root width it is checked at."""
+
+    @pytest.mark.parametrize("text, width", [
+        ("hi: low.d([?a].q u>> 32) => 0", 32),
+        ("h: low.b([?a].w u>> 8) => 0", 8),
+        ('o: low.w(opaque("x")::32 u>> 16) => 0', 16),
+    ])
+    def test_the_high_bits_of_a_wide_read_are_sampled(self, text, width):
+        from il_rewrite.core.equivalence import verify_rule
+        from il_rewrite.core.ruleset import build_rule_set
+
+        result = verify_rule(text, width, 200)
+        assert not result.equivalent and "NOT equivalent" in result.describe()
+        rule_set = build_rule_set((), [text])
+        assert rule_set.rules == () and len(rule_set.issues) == 1
+
+    def test_drawn_values_cover_every_width(self):
+        env = EvalEnv(width=8, rng=random.Random(1))
+        assert all(env.load(address, 1) < 1 << 8 for address in range(16))  # a read at the root width
+        assert any(env.load(address, 8) >> 8 for address in range(16))  # a 64-bit load gets 64 bits
+        assert any(env.call(address, (), 32) >> 8 for address in range(16))
+        assert any(env.opaque_value(str(index), "", 16) >> 8 for index in range(16))
+        salted = EvalEnv(width=8, salt=7)
+        assert salted.load(0, 8) == EvalEnv(width=8, salt=7).load(0, 8)  # still deterministic per salt
+
+    def test_a_wider_read_keeps_the_bits_a_narrower_read_saw(self):
+        for env in (EvalEnv(width=8, rng=random.Random(3)), EvalEnv(width=8, salt=3)):
+            narrow = env.opaque_value("x", "t")
+            assert narrow < 1 << 8
+            wide = env.opaque_value("x", "t", 64)
+            assert wide & 0xFF == narrow and env.opaque_value("x", "t", 64) == wide
+            assert env.opaque_value("x", "t") == wide  # memoised: one value, read at any width
+            env.reset()
+            assert env.memory == {} and env.drawn == {}

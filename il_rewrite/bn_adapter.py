@@ -27,6 +27,7 @@ guarded; a failure degrades to "no simplification" for that expression.
 from __future__ import annotations
 
 import hashlib
+import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import binaryninja
@@ -84,6 +85,8 @@ MAX_FINDINGS_PER_FUNCTION = 5000
 NEWER_LEDGER_MESSAGE = ("the annotation ledger was written by a newer version of IL Rewrite Rules; update the plugin "
                         "to change or remove its comments")
 _MAX_HLIL_NODES = 500_000
+#: Seconds between two polls of the cancel flag while one expression is being simplified.
+_CANCEL_POLL_SECONDS = 0.05
 _IDENTITY_DEPTH = 6
 
 _MLIL = binaryninja.MediumLevelILOperation
@@ -922,6 +925,7 @@ class _Analyzer:
         self.start = function_start(func)
         self.little_endian = _little_endian(func)
         self.kinds = statement_kinds(engine)
+        self._next_poll = 0.0
 
     def stop(self) -> bool:
         if self.cancelled is not None and self.cancelled():
@@ -929,9 +933,21 @@ class _Analyzer:
             return True
         return False
 
+    def _stop_during_simplify(self) -> bool:
+        """:meth:`stop`, asked at most every :data:`_CANCEL_POLL_SECONDS` (the engine polls before every match)."""
+        now = time.monotonic()
+        if now < self._next_poll:
+            return False
+        self._next_poll = now + _CANCEL_POLL_SECONDS
+        return self.stop()
+
     def simplify(self, expr: Expr) -> Optional[Any]:
         try:
-            result = self.engine.simplify(expr, self.max_iterations)
+            if self.cancelled is None:
+                result = self.engine.simplify(expr, self.max_iterations)
+            else:  # Cancel also interrupts one long simplification (many rules, a large expression)
+                self._next_poll = time.monotonic() + _CANCEL_POLL_SECONDS
+                result = self.engine.simplify(expr, self.max_iterations, should_stop=self._stop_during_simplify)
         except IlRewriteError:
             self.analysis.errors += 1
             return None
@@ -1097,7 +1113,10 @@ def _analyze_hlil(analyzer: _Analyzer, func: Any) -> None:
     while stack:
         node = stack.pop()
         visited += 1
-        if visited > _MAX_HLIL_NODES or analyzer.stop():
+        if visited > _MAX_HLIL_NODES:
+            analysis.truncated = True  # the rest of the function was not analysed
+            return
+        if analyzer.stop():
             return
         index = _Converter._index(node)
         if index is not None:

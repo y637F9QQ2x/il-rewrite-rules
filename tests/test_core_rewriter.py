@@ -333,3 +333,114 @@ class TestSoundness:
                 if original is not None:
                     assert _run(after, env) == original, (format_expr(expr), format_expr(result.expr))
         assert changed > 500
+
+
+def _deep(name, depth, width):
+    node = Var(name, width)
+    for index in range(depth - 1):
+        node = UnaryOp(Op.NOT if index % 2 else Op.NEG, node, width)
+    return node
+
+
+class TestSizeLimitsDuringRewrites:
+    def test_a_subchain_that_cannot_be_reassociated_is_skipped(self):
+        # A balanced chain whose operands are almost MAX_DEPTH deep: re-associating it left-deep would be too deep.
+        w = 32
+        a, b = Var("a", w), Var("b", w)
+        p, q, r, s, t, u = (_deep(name, 123, w) for name in "pqrstu")
+        left = BinOp(Op.ADD, BinOp(Op.ADD, p, BinOp(Op.XOR, a, b, w), w), BinOp(Op.ADD, q, r, w), w)
+        two_and = BinOp(Op.MUL, Const(2, w), BinOp(Op.AND, a, b, w), w)
+        right = BinOp(Op.ADD, BinOp(Op.ADD, two_and, s, w), BinOp(Op.ADD, t, u, w), w)
+        expr = BinOp(Op.ADD, left, right, w)
+        rule = parse_rule("m: (?x ^ ?y) + 2 * (?x & ?y) => ?x + ?y")
+        result = RewriteEngine([rule]).simplify(expr)
+        assert result.expr == expr and result.steps == ()
+        ok = BinOp(Op.ADD, BinOp(Op.ADD, _deep("p", 20, w), BinOp(Op.XOR, a, b, w), w), two_and, w)
+        assert RewriteEngine([rule]).simplify(ok).changed  # the same rule still fires on a shallow chain
+
+    def test_a_subchain_too_deep_to_group_is_skipped(self):
+        # Eight operands in a balanced chain fit, but five of them grouped left-deep would not.
+        w = 32
+        leaves = [_deep(name, 125, w) for name in "abcdefgh"]
+        pairs = [BinOp(Op.ADD, leaves[i], leaves[i + 1], w) for i in range(0, 8, 2)]
+        expr = BinOp(Op.ADD, BinOp(Op.ADD, pairs[0], pairs[1], w), BinOp(Op.ADD, pairs[2], pairs[3], w), w)
+        assert expr.depth == 128
+        rule = parse_rule("r5: (((~?a + ~?b) + ~?c) + ~?d) + ~?e => ~?e")
+        result = RewriteEngine([rule]).simplify(expr)
+        assert result.expr == expr and result.steps == ()
+        shallow = [_deep(name, 21, w) for name in "abcdefgh"]  # odd depth: every leaf is a ~
+        pairs = [BinOp(Op.ADD, shallow[i], shallow[i + 1], w) for i in range(0, 8, 2)]
+        small = BinOp(Op.ADD, BinOp(Op.ADD, pairs[0], pairs[1], w), BinOp(Op.ADD, pairs[2], pairs[3], w), w)
+        assert RewriteEngine([rule]).simplify(small).changed  # the rule does fire on a sub-chain that fits
+
+    def test_a_replacement_too_deep_for_its_consumers_width_is_not_applied(self):
+        rule = parse_rule("t: ?a == ?b => (?a ^ ?b) | 0")
+        expr = BinOp(Op.ADD, BinOp(Op.CMPE, _deep("a", 126, 64), Var("b", 64), 64), Var("c", 32), 32)
+        assert expr.depth == 128
+        result = RewriteEngine([rule], narrow=False).simplify(expr)
+        assert result.expr == expr and result.steps == ()
+
+
+class TestStopSignal:
+    RULES = load_packs(PACK_NAMES)
+
+    def test_a_stop_signal_ends_simplify_early(self):
+        expr = parse_expr("((a ^ b) + 2*(a & b)) + ((c ^ d) + 2*(c & d))")
+        engine = RewriteEngine(self.RULES)
+        assert engine.simplify(expr).changed
+        polls = []
+
+        def should_stop():
+            polls.append(1)
+            return True
+
+        stopped = engine.simplify(expr, should_stop=should_stop)
+        assert stopped.reason == "stopped" and stopped.expr == expr and stopped.steps == () and len(polls) == 1
+        with pytest.raises(ConfigError):
+            engine.simplify(expr, should_stop=5)
+
+    def test_a_stop_after_some_rewrites_keeps_them(self):
+        expr = parse_expr("((a ^ b) + 2*(a & b)) + ((c ^ d) + 2*(c & d))")
+        engine = RewriteEngine(self.RULES)
+        full = engine.simplify(expr)
+        assert len(full.steps) >= 2
+        partial = []
+        for limit in range(1, 200):
+            count = [0]
+
+            def should_stop(count=count, limit=limit):
+                count[0] += 1
+                return count[0] > limit
+
+            result = engine.simplify(expr, should_stop=should_stop)
+            if result.reason != "stopped":
+                break
+            if 0 < len(result.steps) < len(full.steps):
+                partial.append(result)
+        assert partial  # some stop lands between two rewrites
+        assert all(result.changed and result.expr != full.expr for result in partial)
+
+    def test_the_stop_signal_reaches_a_guard_that_accepts_it(self):
+        seen = []
+
+        class Guard:
+            accepts_should_stop = True
+
+            def allows(self, rule, variant, width, slots, should_stop=None):
+                seen.append(should_stop)
+                return True
+
+        class OldGuard:
+            def allows(self, rule, variant, width, slots):
+                return True
+
+        rule = parse_rule("z: ?x ^ ?x => 0")
+        expr = parse_expr("a::32 ^ a::32")
+
+        def never():
+            return False
+
+        assert RewriteEngine([rule], guard=Guard()).simplify(expr, should_stop=never).changed
+        assert seen == [never]
+        assert RewriteEngine([rule], guard=OldGuard()).simplify(expr, should_stop=never).changed
+        assert RewriteEngine([rule], guard=Guard()).simplify(expr).changed and seen[-1] is None

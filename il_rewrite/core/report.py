@@ -364,6 +364,16 @@ def _csv_text(value: str) -> str:
     return "'" + value if value.startswith(_FORMULA_START) else value
 
 
+#: Starts of expression text that the DSL printer never produces, so they can only come from opaque IL text (the
+#: binary's symbols); ``-``, ``+`` and ``@`` are left alone.
+_EXPRESSION_FORMULA_START = ("=", "\t", "\r")
+
+
+def _csv_expression(value: str) -> str:
+    """Expression ``value`` with a leading ``'`` when it starts like a formula that only opaque text can produce."""
+    return "'" + value if value.startswith(_EXPRESSION_FORMULA_START) else value
+
+
 class _RowWriter:
     """``csv.writer`` that quotes every field of a row holding a carriage return or line feed.
 
@@ -389,16 +399,19 @@ def findings_csv(findings: Iterable[Finding]) -> str:
     into ``before``: that expression then does not occur in the IL as such.
     A function name (it comes from the binary's symbols) that a spreadsheet
     would evaluate as a formula is written with a leading ``'``; the
-    expression columns are written as they are (``-x`` is an expression).
+    expression columns are written as they are (``-x`` is an expression),
+    except that one starting with ``=``, a tab or a carriage return (which
+    only opaque IL text, from the binary's symbols, can produce) also gets
+    a leading ``'``.
     """
     buffer = io.StringIO()
     writer = _RowWriter(buffer)
     writer.writerow(["function", "function_start", "address", "before", "after", "rules", "nodes_before", "nodes_after",
                      "forwarded"])
     for item in findings:
-        writer.writerow([_csv_text(item.function), f"{item.function_start:#x}", f"{item.address:#x}", item.before,
-                         item.after, " ".join(item.rules), item.nodes_before, item.nodes_after,
-                         "true" if item.forwarded else "false"])
+        writer.writerow([_csv_text(item.function), f"{item.function_start:#x}", f"{item.address:#x}",
+                         _csv_expression(item.before), _csv_expression(item.after), " ".join(item.rules),
+                         item.nodes_before, item.nodes_after, "true" if item.forwarded else "false"])
     return buffer.getvalue()
 
 

@@ -9,7 +9,9 @@ gap: before a rule rewrites an expression, the engine asks
 width and the operand-width signature of the match.  Signatures that were
 verified (or are trusted, see below) are allowed immediately; any other is
 verified on first use and the verdict is cached.  A signature that fails is
-blocked from then on and listed by :meth:`RuleGuard.blocked`.
+blocked from then on and listed by :meth:`RuleGuard.blocked`, as is one
+whose check runs out of its work budget, and one the check finds the rule
+"cannot apply" at (the matcher has matched it, so nothing covers that use).
 
 Trust:
 
@@ -29,17 +31,19 @@ rule never fires there.  The guard is thread-safe.
 from __future__ import annotations
 
 import threading
-from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
-from .equivalence import DEFAULT_WIDTHS, EquivalenceResult, Prover, checked_signatures, verify_rule
-from .errors import ConfigError
-from .limits import MAX_SAMPLES
+from .equivalence import DEFAULT_WIDTHS, EquivalenceResult, Prover, VerifyBudget, checked_signatures, verify_rule
+from .errors import ConfigError, VerificationStoppedError
+from .limits import MAX_SAMPLES, MAX_VERIFY_WORK
 from .rewriter import RewriteRule
 
-__all__ = ["RuleGuard", "BlockedUse", "MAX_GUARD_ENTRIES"]
+__all__ = ["RuleGuard", "BlockedUse", "MAX_GUARD_ENTRIES", "DEFAULT_GUARD_WORK"]
 
 #: Most verdicts one guard caches.
 MAX_GUARD_ENTRIES = 200_000
+#: Default work budget (check steps) of one verification on first use, a few seconds at most.
+DEFAULT_GUARD_WORK = MAX_VERIFY_WORK // 8
 _MAX_BLOCKED = 1000
 
 Key = Tuple[RewriteRule, int, int, Tuple[int, ...]]
@@ -58,12 +62,20 @@ class BlockedUse(NamedTuple):
 class RuleGuard:
     """Lazily verifies ``(rule, spelling, width, operand widths)`` combinations."""
 
-    def __init__(self, samples: int = 2000, seed: int = 0, prover: Optional[Prover] = None) -> None:
+    #: :meth:`allows` takes a ``should_stop`` keyword (the rewrite engine passes its caller's stop signal).
+    accepts_should_stop = True
+
+    def __init__(self, samples: int = 2000, seed: int = 0, prover: Optional[Prover] = None,
+                 work_limit: int = DEFAULT_GUARD_WORK) -> None:
         if isinstance(samples, bool) or not isinstance(samples, int) or not 1 <= samples <= MAX_SAMPLES:
             raise ConfigError(f"samples must be an integer between 1 and {MAX_SAMPLES}")
         if prover is not None and not callable(prover):
             raise ConfigError("prover must be callable")
+        if isinstance(work_limit, bool) or not isinstance(work_limit, int) or not 1 <= work_limit <= MAX_VERIFY_WORK:
+            raise ConfigError(f"work_limit must be an integer between 1 and {MAX_VERIFY_WORK}")
         self.samples = int(samples)
+        #: Check steps one verification on first use may spend (it runs inside a rewrite).
+        self.work_limit = int(work_limit)
         self.seed = int(seed)
         #: Optional decision procedure asked about each signature verified on first use.
         self.prover = prover
@@ -100,8 +112,15 @@ class RuleGuard:
 
     # -- queries ---------------------------------------------------------------------
 
-    def allows(self, rule: RewriteRule, variant: int, width: int, slots: Sequence[int]) -> bool:
-        """Whether ``rule`` may rewrite an expression with this signature (verifying it on first use)."""
+    def allows(self, rule: RewriteRule, variant: int, width: int, slots: Sequence[int],
+               should_stop: Optional[Callable[[], bool]] = None) -> bool:
+        """Whether ``rule`` may rewrite an expression with this signature (verifying it on first use).
+
+        A check on first use spends at most :attr:`work_limit` steps (see
+        :class:`~.equivalence.VerifyBudget`); one that runs out is blocked.
+        ``should_stop`` (a callable) interrupts it: the use is refused and no
+        verdict is kept, so a later use checks again.
+        """
         key: Key = (rule, variant, width, tuple(slots))
         with self._lock:
             verdict = self._verdicts.get(key)
@@ -114,9 +133,18 @@ class RuleGuard:
             return self._decide(key, False, "an operand of unknown width cannot be verified")
         if standard and width in DEFAULT_WIDTHS and key[3] in self._standard_set(rule, variant, width):
             return self._decide(key, True, "")
-        result = verify_rule(rule, width, self.samples, self.seed, slots=key[3], variant=variant, prover=self.prover)
+        try:
+            result = verify_rule(rule, width, self.samples, self.seed, slots=key[3], variant=variant,
+                                 prover=self.prover, should_stop=should_stop, budget=VerifyBudget(self.work_limit))
+        except VerificationStoppedError as exc:
+            if exc.cancelled:
+                return False
+            return self._decide(key, False, f"could not be verified: {exc}")
         with self._lock:
             self.verified += 1
+        if result.vacuous:
+            # The matcher has already matched, so a verdict that the rule "cannot apply" covers nothing here.
+            return self._decide(key, False, f"not verified for this match: {result.describe()}")
         return self._decide(key, result.equivalent, result.describe())
 
     def _standard_set(self, rule: RewriteRule, variant: int, width: int) -> frozenset:

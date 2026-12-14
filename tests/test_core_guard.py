@@ -142,3 +142,43 @@ def test_concurrent_queries_give_consistent_verdicts():
     assert verdicts == [expected[item] for item in queries]
     assert sorted(use.width for use in guard.blocked()) == [16, 40]
     assert len(guard) == 4
+
+
+class TestMatchedUsesNeedAVerdict:
+    def test_a_rule_that_cannot_apply_at_a_width_is_blocked_where_it_matched(self):
+        from il_rewrite.core.expr import BinOp, Const, Op, Var
+        from il_rewrite.core.rewriter import RewriteEngine
+        from il_rewrite.core.ruleset import build_rule_set, make_guard
+
+        # Sound at 32 bits only; a sized wildcard still accepts a 64-bit comparison, so it matches at 64 bits.
+        rule_set = build_rule_set((), ["m: ?x::32 + 0xffffffff => ?x - 1"])
+        assert [rule.name for rule in rule_set.rules] == ["m"]
+        guard = make_guard(rule_set)
+        engine = RewriteEngine(rule_set.rules, guard=guard)
+        compare = BinOp(Op.CMPE, Var("a", 64), Var("b", 64), 64)
+        expr = BinOp(Op.ADD, compare, Const(0xFFFFFFFF, 64), 64)
+        assert engine.simplify(expr).expr == expr
+        assert [(use.rule, use.width) for use in guard.blocked()] == [("m", 64)]
+        assert "not verified for this match" in guard.blocked()[0].reason
+
+
+class TestLazyCheckBudget:
+    SLOW = parse_rule("q: (?x & ?c:const) | (?x & ?d:const) => ?x & (?c | ?d) where popcount(?c ^ ?d) == 3, (?c & ?d) == 0")
+
+    def test_a_check_that_runs_out_of_its_budget_is_blocked(self):
+        guard = RuleGuard(samples=2000, work_limit=500)
+        assert guard.allows(self.SLOW, 0, 24, ()) is False
+        assert guard.verdict(self.SLOW, 0, 24, ()) is False
+        assert "could not be verified" in guard.blocked()[0].reason and "work budget" in guard.blocked()[0].reason
+        assert RuleGuard(samples=2000).allows(self.SLOW, 0, 24, ()) is True  # the default budget is enough
+
+    def test_a_stopped_check_refuses_the_use_but_keeps_no_verdict(self):
+        guard = RuleGuard(samples=2000)
+        assert guard.allows(self.SLOW, 0, 24, (), should_stop=lambda: True) is False
+        assert guard.verdict(self.SLOW, 0, 24, ()) is None and guard.blocked() == []
+        assert guard.allows(self.SLOW, 0, 24, ()) is True
+
+    @pytest.mark.parametrize("limit", [0, -1, True, 1.5, guard_module.MAX_VERIFY_WORK + 1])
+    def test_the_work_limit_is_validated(self, limit):
+        with pytest.raises(ConfigError):
+            RuleGuard(work_limit=limit)

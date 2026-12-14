@@ -112,3 +112,11 @@ def test_csv_neutralises_formulas_in_function_names_only():
     for name in ("+a", "-a", "@a", "\ta"):
         assert _csv_rows(findings_csv([Finding(name, 0, 0, "a", "b", ())]))[1][0] == "'" + name
     assert "\r" not in findings_csv([finding()]) and findings_csv([finding()]).count("\n") == 2
+
+
+def test_csv_neutralises_formulas_that_only_opaque_text_can_start():
+    text = findings_csv([Finding("f", 0, 0, '=HYPERLINK("http://x")(y) ^ 0', '=HYPERLINK("http://x")(y)', ("r",)),
+                         Finding("g", 0, 4, "\tx", "\rx", ())])
+    rows = _csv_rows(text)
+    assert rows[1][3] == "'" + '=HYPERLINK("http://x")(y) ^ 0' and rows[1][4] == "'" + '=HYPERLINK("http://x")(y)'
+    assert rows[2][3] == "'\tx" and rows[2][4] == "'\rx"

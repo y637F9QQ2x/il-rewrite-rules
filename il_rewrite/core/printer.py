@@ -116,6 +116,8 @@ class _Printer:
         if isinstance(node, WidthRef):
             return WIDTH_NAME, _PRIMARY
         if isinstance(node, Var):
+            if self.lossless and node.name == WIDTH_NAME:
+                return f"`{node.name}`", _PRIMARY  # a bare W is the matched width in rule text
             return format_name(node.name), _PRIMARY
         if isinstance(node, Const):
             text = format_number(node.value)

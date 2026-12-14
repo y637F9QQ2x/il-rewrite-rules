@@ -244,6 +244,26 @@ class TestAnalysis:
         analysis = adapter.analyze_function(bv.add_function(8, "blocks", broken), ENGINE)
         assert analysis.no_il and analysis.errors == 0
 
+    def test_cancel_interrupts_a_simplification_in_progress(self, monkeypatch):
+        monkeypatch.setattr(adapter, "_CANCEL_POLL_SECONDS", 0.0)  # poll at every match attempt
+        b = build([("assign", "r", "(a ^ b) + 2 * (a & b)"), ("assign", "s", "c ^ c")])
+        _, func = view_with(b)
+        flag = {"cancel": False, "polls": 0}
+
+        def cancelled():
+            flag["polls"] += 1
+            return flag["cancel"]
+
+        class Cancelling(RewriteEngine):
+            def simplify(self, expr, max_iterations=100, should_stop=None):
+                assert should_stop is not None
+                flag["cancel"] = True  # Cancel is pressed while the first expression is being simplified
+                return super().simplify(expr, max_iterations, should_stop=should_stop)
+
+        analysis = adapter.analyze_function(func, Cancelling(load_packs(PACK_NAMES)), cancelled=cancelled)
+        assert analysis.cancelled and analysis.expressions == 1 and analysis.findings == []
+        assert adapter.analyze_function(func, ENGINE, cancelled=lambda: False).findings  # not cancelled: findings
+
     def test_engine_errors_are_counted(self):
         b = build([("assign", "r", "a ^ a")])
         _, func = view_with(b)
