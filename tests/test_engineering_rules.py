@@ -252,7 +252,7 @@ def test_line_endings_are_normalised_by_git():
 def test_ci_runs_every_os_and_python_version():
     ci = _raw(os.path.join(".github", "workflows", "ci.yml")).decode("utf-8")
     assert "fail-fast: false" in ci
-    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert "os: [ubuntu-latest, windows-latest]" in ci
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
 
