@@ -116,6 +116,7 @@ def _parse_lines(
     strict: bool,
     prefix: str,
 ) -> RuleSet:
+    items = iter(items)
     entries: List[RuleEntry] = []
     issues: List[RuleIssue] = []
     seen: Dict[str, int] = {}
@@ -131,7 +132,8 @@ def _parse_lines(
         if not stripped or stripped.startswith("#"):
             continue
         if len(entries) >= MAX_RULES:
-            message = f"more than {MAX_RULES} rules; the rest are ignored"
+            ignored = 1 + sum(1 for _, rest in items if _is_rule_item(rest))
+            message = f"more than {MAX_RULES} rules; at least {ignored} rule line(s) from line {number} on were ignored"
             if strict:
                 raise ParseError(message, line=number)
             issues.append(RuleIssue(source, number, message))
@@ -161,6 +163,14 @@ def _parse_lines(
     return RuleSet(tuple(entries), tuple(issues))
 
 
+def _is_rule_item(raw: Any) -> bool:
+    """Whether ``raw`` would be read as a rule (anything but a blank or comment line)."""
+    if not isinstance(raw, str):
+        return True
+    stripped = raw.strip()
+    return bool(stripped) and not stripped.startswith("#")
+
+
 def parse_rules(text: Any, source: str = "<rules>", strict: bool = False, prefix: str = "rule") -> RuleSet:
     """Parse a rules file.
 
@@ -183,12 +193,15 @@ def parse_rule_list(rules: Any, source: str = "settings", strict: bool = False, 
     if isinstance(rules, (str, bytes)) or not hasattr(rules, "__iter__"):
         raise ParseError("expected a list of rule strings")
     prefix = _check_prefix(prefix)
-    items = []
-    for number, item in enumerate(rules, 1):
-        if number > MAX_RULES + 1:
-            break
-        items.append((number, item))
-    return _parse_lines(items, source, strict, prefix)
+
+    def numbered() -> Iterable[Tuple[int, Any]]:
+        # Read lazily: the parser stops at MAX_RULES rules and only counts the items after them.
+        for number, item in enumerate(rules, 1):
+            if number > MAX_RULES_TEXT:
+                raise ParseError(f"more than {MAX_RULES_TEXT} rule items")
+            yield number, item
+
+    return _parse_lines(numbered(), source, strict, prefix)
 
 
 def format_rules(rules: Iterable[RewriteRule], header: Optional[str] = None) -> str:

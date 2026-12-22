@@ -9,6 +9,15 @@ off), finds the MLIL (or HLIL) expressions they match, and either reports them
 MLIL before High Level IL is generated, so the decompiler shows the simplified
 code.
 
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`), or
+copy (or clone) this repository into the Binary Ninja user plugin directory
+(`Plugins > Open Plugin Folder...`) and restart Binary Ninja. It needs Binary
+Ninja build 10601 or later with Python 3 and no other packages. Optionally,
+install the `z3-solver` package into the Python that Binary Ninja uses to
+prove rules with an SMT solver (see "Equivalence checking").
+
 ## Quick start
 
 1. **Plugins > IL Rewrite Rules > Find Simplifications in Current Function**

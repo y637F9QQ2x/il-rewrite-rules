@@ -31,6 +31,10 @@ def test_user_rules():
     assert config.user_rules == ("a => b",) and len(warnings) == 2
     many, warnings = normalize_config({"userRules": [f"r{i}: ?x => {i}" for i in range(MAX_RULES + 3)]})
     assert len(many.user_rules) == MAX_RULES and any("more than" in w for w in warnings)
+    assert f"userRules: more than {MAX_RULES} rules, at least 3 rule(s) ignored" in warnings
+    extra = [f"r{i}: ?x => {i}" for i in range(MAX_RULES)] + ["", "late: ?x => 1", "  ", "x" * (MAX_TEXT_LENGTH + 1)]
+    assert f"userRules: more than {MAX_RULES} rules, at least 2 rule(s) ignored" in normalize_config(
+        {"userRules": extra})[1]
     assert normalize_config({"userRules": None})[0].user_rules == ()
 
 

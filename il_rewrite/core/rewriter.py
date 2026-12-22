@@ -681,13 +681,15 @@ class _StoppableGuard:
 
 
 class _Run:
-    __slots__ = ("fires", "steps", "trace", "normal", "changed", "steps_exhausted", "fire_limited", "budget_exhausted",
-                 "should_stop", "stopped", "guard")
+    __slots__ = ("fires", "steps", "trace", "fired", "normal", "changed", "steps_exhausted", "fire_limited",
+                 "budget_exhausted", "should_stop", "stopped", "guard")
 
     def __init__(self, rule_count: int, guard: Any = None, should_stop: Optional[Callable[[], bool]] = None) -> None:
         self.fires = [0] * rule_count
         self.steps = 0
         self.trace: List[RewriteStep] = []
+        #: Rule position behind each trace entry (None for a constant fold), for :meth:`rollback`.
+        self.fired: List[Optional[int]] = []
         self.normal: set = set()
         self.changed = False
         self.steps_exhausted = False
@@ -698,6 +700,20 @@ class _Run:
         if guard is not None and should_stop is not None and getattr(guard, "accepts_should_stop", False):
             guard = _StoppableGuard(guard, should_stop)
         self.guard = guard
+
+    def record(self, step: RewriteStep, position: Optional[int]) -> None:
+        """Append a rewrite to the trace (``position`` None: a constant fold)."""
+        self.trace.append(step)
+        self.fired.append(position)
+
+    def rollback(self, length: int) -> None:
+        """Undo every rewrite recorded after the first ``length`` trace entries."""
+        while len(self.trace) > length:
+            self.trace.pop()
+            position = self.fired.pop()
+            self.steps -= 1
+            if position is not None:
+                self.fires[position] -= 1
 
     def halted(self) -> bool:
         """Whether the caller's stop signal fired (polled before every match attempt)."""
@@ -856,13 +872,17 @@ class RewriteEngine:
         settled = True
         if children:
             contexts = _child_contexts(node)
+            mark, changed = len(run.trace), run.changed
             rebuilt = [self._round(child, run, ctx) for child, ctx in zip(children, contexts)]
             settled = all(child in run.normal for child in rebuilt)
             if any(new is not old for new, old in zip(rebuilt, children)):
                 try:
                     node = node.with_children(rebuilt)
                 except ExprError:
-                    # A non-shrinking rule grew the tree past a limit: keep the old subtree.
+                    # A non-shrinking rule grew the tree past a limit: keep the old subtree and
+                    # forget the discarded child rewrites, so the trace matches the result.
+                    run.rollback(mark)
+                    run.changed = changed
                     run.fire_limited = True
                     return node
         rewritten = self._rewrite_here(node, run)
@@ -874,7 +894,7 @@ class RewriteEngine:
             adapted = _adapt(node, rewritten, context)
         except ExprError:
             # The replacement cannot take its consumer's width within the size limits: keep the old node.
-            run.trace.pop()
+            run.rollback(len(run.trace) - 1)
             run.fire_limited = True
             return node
         run.changed = True
@@ -890,13 +910,13 @@ class RewriteEngine:
             folded = fold_constant(node)
             if folded is not None and folded != node:
                 run.steps += 1
-                run.trace.append(RewriteStep(FOLD_RULE_NAME, node, folded))
+                run.record(RewriteStep(FOLD_RULE_NAME, node, folded), None)
                 return folded
         positions = self._index.get(_root_key(node), ())
         for position in positions:
             result = self._try(position, node, run)
             if result is not None:
-                run.trace.append(RewriteStep(self.rules[position].name, node, result))
+                run.record(RewriteStep(self.rules[position].name, node, result), position)
                 return result
         if self.associative and isinstance(node, BinOp) and node.op in AC_OPS and positions:
             return self._rewrite_subchain(node, positions, run)
@@ -953,7 +973,7 @@ class RewriteEngine:
                         run.fires[position] -= 1
                         run.steps -= 1
                         continue
-                    run.trace.append(RewriteStep(rule.name, node, new))
+                    run.record(RewriteStep(rule.name, node, new), position)
                     return new
         return None
 

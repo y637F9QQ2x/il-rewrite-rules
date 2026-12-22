@@ -5,6 +5,7 @@ import io
 
 from il_rewrite.core.equivalence import EquivalenceResult, verify_rule_widths
 from il_rewrite.core.report import (
+    MAX_REPORT_ROWS,
     AnalysisSummary,
     Finding,
     findings_csv,
@@ -15,7 +16,7 @@ from il_rewrite.core.report import (
     render_rules,
     render_verification,
 )
-from il_rewrite.core.ruleset import build_rule_set
+from il_rewrite.core.ruleset import RuleSet, build_rule_set, parse_rules
 
 
 def finding(address=0x1004, before="a ^ a", after="0", rules=("xor_self",), function="sub_1000"):
@@ -79,6 +80,43 @@ def test_rules_report():
     assert "`?x |`" in markdown
     plain = render_rules("Rules", build_rule_set([], []))[0]
     assert "0 active rule(s)" in plain and "Problems" not in plain
+    assert "not shown" not in markdown + text and "not listed" not in markdown + text
+
+
+def test_verification_report_notes_rows_past_the_cap():
+    good = verify_rule_widths("?x ^ ?x => 0", samples=50)
+    bad = {8: EquivalenceResult(False, 8, 3, counterexample=(("?x", 1),), lhs=1, rhs=0, reason="the two sides differ")}
+    results = [(f"r{i}", f"r{i}: ?x ^ ?x => 0", good) for i in range(MAX_REPORT_ROWS)] + [("last", "last: ?x => 0", bad)]
+    markdown, text = render_verification("Verify", results)
+    assert f"{MAX_REPORT_ROWS + 1} rule(s) checked, 1 failed." in markdown
+    assert "[FAIL] last" not in text
+    assert "... and 1 more checked rule(s) (not shown)." in markdown and "... and 1 more checked rule(s) (not shown)." in text
+    full = render_verification("Verify", results[:MAX_REPORT_ROWS])
+    assert "not shown" not in full[0] + full[1]
+
+
+def test_rules_report_notes_rules_problems_and_blocked_uses_past_the_cap():
+    rules = "\n".join(f"r{i}: ?x ^ ?x => {i}" for i in range(1000))
+    many = RuleSet(parse_rules(rules).entries * 3, parse_rules("?x |\n" * (MAX_REPORT_ROWS + 3)).issues)
+    assert len(many.entries) > MAX_REPORT_ROWS and len(many.issues) == MAX_REPORT_ROWS + 3
+    blocked = tuple(f"use{i} at 128 bits: NOT equivalent" for i in range(MAX_REPORT_ROWS + 4))
+    markdown, text = render_rules("Rules", many, blocked)
+    hidden = len(many.entries) - MAX_REPORT_ROWS
+    for output in (markdown, text):
+        assert f"... and {hidden} more active rule(s) (not shown)." in output
+        assert "... and 3 more problem(s) (not shown)." in output
+        assert "... and 4 more blocked use(s) (not shown)." in output
+    assert f"use{MAX_REPORT_ROWS}" not in text and "not listed" not in text
+
+
+def test_rules_report_counts_blocked_uses_the_guard_did_not_record():
+    markdown, text = render_rules("Rules", build_rule_set([], []), ("w at 128 bits: NOT equivalent",), 7)
+    for output in (markdown, text):
+        assert "At least 7 more use(s) were blocked (not listed)." in output
+    assert markdown.index("## Blocked uses") < markdown.index("At least 7")
+    markdown, text = render_rules("Rules", build_rule_set([], []), (), 2)
+    assert "## Blocked uses" in markdown and "Blocked uses:" in text and "At least 2 more" in text
+    assert "not listed" not in render_rules("Rules", build_rule_set([], []), ("w",), 0)[0]
 
 
 def test_group_by_address():

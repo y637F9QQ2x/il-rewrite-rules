@@ -356,7 +356,24 @@ class TestShowRules:
 
     def test_blocked_helper_without_guard(self, plugin_env):
         compiled = plugin_env.CompiledRules(plugin_env.build_rule_set([]), plugin_env.RewriteEngine([]))
-        assert compiled.blocked() == ()
+        assert compiled.blocked() == () and compiled.blocked_dropped() == 0
+
+    def test_blocked_uses_past_the_cap_are_counted_and_logged(self, plugin_env, monkeypatch):
+        from il_rewrite.core import guard as guard_module
+
+        monkeypatch.setattr(guard_module, "_MAX_BLOCKED", 1)
+        bn.Settings().set_string_list("il_rewrite.userRules", ["sx16: sx(?x) ^ sx(?x) => 0"])
+        compiled = plugin_env.CACHE.get(plugin_env.read_config()[0])
+        sx = next(rule for rule in compiled.rule_set.rules if rule.name == "sx16")
+        for slots in ((0, 0), (8, 0), (16, 0)):
+            assert not compiled.guard.allows(sx, 0, 32, slots)
+        assert len(compiled.blocked()) == 1 and compiled.blocked_dropped() == 2
+        bv = make_view()
+        plugin_env.cmd_show_rules(bv)
+        _, markdown, text = bv.reports[-1]
+        assert "At least 2 more use(s) were blocked (not listed)." in markdown
+        assert "At least 2 more use(s) were blocked (not listed)." in text
+        assert any("at least 2 more blocked rule use(s)" in message for level, message, _ in bn.LOG if level == "warn")
 
 
 def test_adapter_rewrite_log_entries_match_the_report_format(plugin_env):

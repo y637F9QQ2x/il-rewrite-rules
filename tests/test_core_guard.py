@@ -27,6 +27,27 @@ class TestUnknownWidths:
         (use,) = guard.blocked()
         assert use == BlockedUse("ext", width, tuple(slots), 0, "an operand of unknown width cannot be verified")
 
+    def test_refusals_past_the_blocked_list_cap_are_counted(self, monkeypatch):
+        monkeypatch.setattr(guard_module, "_MAX_BLOCKED", 2)
+        guard = RuleGuard(samples=100)
+        for slots in ((0,), (8, 0), (16, 0), (24, 0), (40, 0)):
+            assert guard.allows(EXTENSION, 0, 32, slots) is False
+        assert [use.operand_widths for use in guard.blocked()] == [(0,), (8, 0)]
+        assert guard.blocked_dropped == 3
+        assert guard.allows(EXTENSION, 0, 32, (16, 0)) is False  # a cached refusal is not counted again
+        assert guard.allows(SOUND, 0, 32, ()) is True
+        assert guard.blocked_dropped == 3 and RuleGuard(samples=100).blocked_dropped == 0
+
+    def test_refusals_that_are_not_cached_are_not_counted(self, monkeypatch):
+        # A use whose verdict cannot be cached may be refused again; the count stays a lower bound.
+        monkeypatch.setattr(guard_module, "_MAX_BLOCKED", 1)
+        monkeypatch.setattr(guard_module, "MAX_GUARD_ENTRIES", 1)
+        guard = RuleGuard(samples=100)
+        for _ in range(3):
+            assert guard.allows(EXTENSION, 0, 32, (0,)) is False
+            assert guard.allows(EXTENSION, 0, 32, (8, 0)) is False
+        assert len(guard.blocked()) == 1 and guard.blocked_dropped == 0
+
     def test_exempt_rules_are_allowed_everywhere(self):
         guard = RuleGuard(samples=100)
         guard.exempt(WRONG)

@@ -82,6 +82,7 @@ class RuleGuard:
         self._lock = threading.Lock()
         self._verdicts: Dict[Key, bool] = {}
         self._blocked: Dict[Key, str] = {}
+        self._blocked_dropped = 0
         self._standard: Set[RewriteRule] = set()
         self._standard_signatures: Dict[Tuple[RewriteRule, int, int], frozenset] = {}
         self._exempt: Set[RewriteRule] = set()
@@ -160,9 +161,14 @@ class RuleGuard:
 
     def _decide(self, key: Key, verdict: bool, reason: str) -> bool:
         with self._lock:
+            new = key not in self._verdicts
             self._store(key, verdict)
-            if not verdict and len(self._blocked) < _MAX_BLOCKED:
-                self._blocked.setdefault(key, reason)
+            if not verdict:
+                if len(self._blocked) < _MAX_BLOCKED:
+                    self._blocked.setdefault(key, reason)
+                elif new and key in self._verdicts:
+                    # Counted once per cached verdict, so the count never exceeds the uses left out.
+                    self._blocked_dropped += 1
         return verdict
 
     def _store(self, key: Key, verdict: bool) -> None:
@@ -174,6 +180,12 @@ class RuleGuard:
         with self._lock:
             items = list(self._blocked.items())
         return [BlockedUse(rule.name, width, slots, variant, reason) for (rule, variant, width, slots), reason in items]
+
+    @property
+    def blocked_dropped(self) -> int:
+        """At least this many refused uses were left out of :meth:`blocked` (its list is capped)."""
+        with self._lock:
+            return self._blocked_dropped
 
     def verdict(self, rule: RewriteRule, variant: int, width: int, slots: Sequence[int]) -> Optional[bool]:
         """The cached verdict, if any (no verification is started)."""

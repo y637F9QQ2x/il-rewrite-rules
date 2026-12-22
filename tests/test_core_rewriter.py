@@ -9,7 +9,7 @@ from _gen import obfuscate, typed_expr
 from il_rewrite.core.errors import ConfigError, EvalError, ExprError, ParseError, RuleError
 from il_rewrite.core.evaluate import EvalEnv, compile_expr
 from il_rewrite.core.expr import BinOp, Call, Const, Load, Op, Opaque, Phi, Store, UnaryOp, Var
-from il_rewrite.core.limits import MAX_ITERATIONS
+from il_rewrite.core.limits import MAX_ITERATIONS, MAX_NODES
 from il_rewrite.core.pattern import COMPLEMENT_OF, WildConst, WildExpr, WildVar, parse_expr, parse_pattern
 from il_rewrite.core.printer import format_expr
 from il_rewrite.core.rewriter import (
@@ -379,6 +379,46 @@ class TestSizeLimitsDuringRewrites:
         assert expr.depth == 128
         result = RewriteEngine([rule], narrow=False).simplify(expr)
         assert result.expr == expr and result.steps == ()
+
+    def test_a_replacement_dropped_for_its_consumers_width_uses_no_fire_or_step(self):
+        # The deep comparison's rewrite is discarded; it must not spend the rule's only fire or the only step.
+        rule = parse_rule("t: ?a == ?b => (?a ^ ?b) | 0")
+        assert not rule.shrinking
+        deep = BinOp(Op.CMPE, _deep("a", 126, 64), Var("b", 64), 64)
+        shallow = BinOp(Op.CMPE, Var("c", 64), Var("d", 64), 64)
+        expr = BinOp(Op.ADD, deep, shallow, 32)
+        result = RewriteEngine([rule], narrow=False, max_fires=1).simplify(expr)
+        assert [step.rule for step in result.steps] == ["t"] and result.steps[0].before == shallow
+        assert result.expr.left == deep and result.expr != expr
+        zero = parse_rule("z: ?x ^ ?x => 0")
+        expr = BinOp(Op.ADD, deep, BinOp(Op.XOR, Var("c", 32), Var("c", 32), 32), 32)
+        result = RewriteEngine([rule, zero], narrow=False, max_steps=1).simplify(expr)
+        assert [step.rule for step in result.steps] == ["z"]  # the dropped rewrite did not use the only step
+        assert result.expr == BinOp(Op.ADD, deep, Const(0, 32), 32)
+
+    def test_child_rewrites_discarded_by_the_node_limit_leave_no_trace(self):
+        # Growing the a - b leaf pushes the root past MAX_NODES, so the old tree is kept: no step may be reported.
+        names = iter(range(10000))
+
+        def tree(count):
+            if count == 1:
+                return Var(f"v{next(names)}", 32)
+            left = (count - 1) // 2
+            left -= 1 - left % 2
+            return BinOp(Op.XOR, tree(left), tree(count - 1 - left), 32)
+
+        leaf = BinOp(Op.SUB, Var("a", 32), Var("b", 32), 32)
+        expr = BinOp(Op.ADD, BinOp(Op.XOR, leaf, tree(2043), 32), UnaryOp(Op.NOT, tree(2047), 32), 32)
+        assert expr.node_count == MAX_NODES
+        rule = parse_rule("grow: ?x - ?y => ?x + -?y")
+        assert not rule.shrinking
+        result = RewriteEngine([rule], narrow=False).simplify(expr)
+        assert result.expr == expr and result.steps == () and result.rules_applied == ()
+        assert result.reason == "max_fires" and result.iterations == 1
+        # every reported step is reflected in the result when the same leaf has room to grow
+        small = BinOp(Op.ADD, BinOp(Op.XOR, leaf, tree(3), 32), Var("w", 32), 32)
+        grown = RewriteEngine([rule], narrow=False).simplify(small)
+        assert [step.rule for step in grown.steps] == ["grow"] and grown.expr != small
 
 
 class TestStopSignal:

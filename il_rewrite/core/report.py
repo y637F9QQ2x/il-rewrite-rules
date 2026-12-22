@@ -253,6 +253,15 @@ def render_findings(
     return "\n".join(md) + "\n", "\n".join(text) + "\n"
 
 
+def _not_shown(md: List[str], text: List[str], total: int, what: str) -> None:
+    """Note the rows a :data:`MAX_REPORT_ROWS` cap left out of a list of ``total`` items."""
+    hidden = total - MAX_REPORT_ROWS
+    if hidden > 0:
+        note = f"... and {hidden} more {what} (not shown)."
+        md.extend(["", md_text(note)])
+        text.append(note)
+
+
 def _passed(by_width: Mapping[int, EquivalenceResult]) -> str:
     """Summary of results that all passed; widths at which the rule cannot match are listed apart."""
     applies = {width: result for width, result in by_width.items() if not result.vacuous}
@@ -292,11 +301,16 @@ def render_verification(
             details = _passed(by_width)
         md.append(f"| {md_code(rule_text)} | {verdict} | {md_text(details)} |")
         text.append(f"[{verdict}] {_clip(name)}: {_clip(details, 1000)}")
+    _not_shown(md, text, len(results), "checked rule(s)")
     return "\n".join(md) + "\n", "\n".join(text) + "\n"
 
 
-def render_rules(title: str, rule_set: RuleSet, blocked: Sequence[str] = ()) -> Tuple[str, str]:
-    """Report of the active rules, of the rejected ones and of uses the guard blocked."""
+def render_rules(title: str, rule_set: RuleSet, blocked: Sequence[str] = (),
+                 blocked_dropped: int = 0) -> Tuple[str, str]:
+    """Report of the active rules, of the rejected ones and of uses the guard blocked.
+
+    ``blocked_dropped`` counts blocked uses the guard refused but did not record (its list is capped).
+    """
     rules = rule_set.entries
     header = f"{len(rules)} active rule(s), {len(rule_set.issues)} problem(s)."
     md: List[str] = [f"# {md_text(title)}", "", md_text(header), ""]
@@ -314,6 +328,7 @@ def render_rules(title: str, rule_set: RuleSet, blocked: Sequence[str] = ()) -> 
         where = entry.source if not entry.line else f"{entry.source}:{entry.line}"
         md.append(f"| {md_code(entry.rule.text)} | {md_text(where)} | {how} |")
         text.append(f"{_clip(entry.rule.text, 1000)}    [{where}, {how}]")
+    _not_shown(md, text, len(rules), "active rule(s)")
     if rule_set.issues:
         md.append("")
         md.append("## Problems")
@@ -323,6 +338,7 @@ def render_rules(title: str, rule_set: RuleSet, blocked: Sequence[str] = ()) -> 
         for issue in rule_set.issues[:MAX_REPORT_ROWS]:
             md.append(f"- {md_text(issue.describe())}" + (f": {md_code(issue.text, table=False)}" if issue.text else ""))
             text.append(f"- {_clip(issue.describe(), 1000)}" + (f": {_clip(issue.text)}" if issue.text else ""))
+        _not_shown(md, text, len(rule_set.issues), "problem(s)")
     if blocked:
         md.extend(["", "## Blocked uses", "",
                    "These rules were not applied at the listed widths, because the check at that width failed or the "
@@ -331,6 +347,14 @@ def render_rules(title: str, rule_set: RuleSet, blocked: Sequence[str] = ()) -> 
         for line in blocked[:MAX_REPORT_ROWS]:
             md.append(f"- {md_text(line)}")
             text.append(f"- {_clip(line, 1000)}")
+        _not_shown(md, text, len(blocked), "blocked use(s)")
+    if blocked_dropped > 0:
+        if not blocked:
+            md.extend(["", "## Blocked uses"])
+            text.extend(["", "Blocked uses:"])
+        note = f"At least {blocked_dropped} more use(s) were blocked (not listed)."
+        md.extend(["", md_text(note)])
+        text.append(note)
     return "\n".join(md) + "\n", "\n".join(text) + "\n"
 
 

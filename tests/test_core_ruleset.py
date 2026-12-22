@@ -57,6 +57,10 @@ class TestParseRules:
         rule_set = parse_rules(many)
         assert len(rule_set.rules) == MAX_RULES
         assert "more than" in rule_set.issues[-1].message
+        assert rule_set.issues[-1].message == (
+            f"more than {MAX_RULES} rules; at least 5 rule line(s) from line {MAX_RULES + 1} on were ignored")
+        padded = many + "\n\n# comment\n   \nbad +"
+        assert "at least 6 rule line(s)" in parse_rules(padded).issues[-1].message
         with pytest.raises(ParseError):
             parse_rules(many, strict=True)
         long_line = "r: " + "?x + " * (MAX_TEXT_LENGTH // 5) + "?x => ?x"
@@ -85,6 +89,20 @@ class TestParseRules:
             parse_rule_list([5], strict=True)
         rules = [f"r{i}: ?x ^ ?x => {i}" for i in range(MAX_RULES + 10)]
         assert len(parse_rule_list(rules).rules) == MAX_RULES
+        issue = parse_rule_list(rules + ["", "# c", 5]).issues[-1]
+        assert issue.line == MAX_RULES + 1
+        assert issue.message == f"more than {MAX_RULES} rules; at least 11 rule line(s) from line {MAX_RULES + 1} on were ignored"
+        # items past MAX_RULES + 1 are still parsed while the rule count is under the cap
+        late = parse_rule_list([""] * (MAX_RULES + 5) + ["late: ?x - ?x => 0", "?x +"])
+        assert [rule.name for rule in late.rules] == ["late"] and late.issues[0].line == MAX_RULES + 7
+        assert len(parse_rule_list(iter(rules)).rules) == MAX_RULES  # any iterable, read lazily
+
+    def test_rule_lists_longer_than_the_text_limit(self, monkeypatch):
+        from il_rewrite.core import ruleset as ruleset_module
+
+        monkeypatch.setattr(ruleset_module, "MAX_RULES_TEXT", 3)
+        with pytest.raises(ParseError, match="more than 3 rule items"):
+            parse_rule_list(["", "", "", "a: ?x - ?x => 0"])
 
 
 class TestFormatRules:

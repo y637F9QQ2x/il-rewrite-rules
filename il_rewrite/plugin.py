@@ -282,6 +282,10 @@ class CompiledRules:
             lines.append(f"{use.rule} at {use.width} bits{widths}: {use.reason}")
         return tuple(lines)
 
+    def blocked_dropped(self) -> int:
+        """At least this many refused uses are missing from :meth:`blocked` (the guard's list is capped)."""
+        return 0 if self.guard is None else self.guard.blocked_dropped
+
 
 def compile_rules(config: EngineConfig, should_stop: Optional[Callable[[], bool]] = None,
                   progress: Optional[Callable[[int, int], None]] = None) -> CompiledRules:
@@ -968,7 +972,10 @@ def _show_rules(bv: Any, task: Any = None) -> Optional[CompiledRules]:
         binaryninja.log_info(f"{TITLE}: Show Active Rules was cancelled while the rules were being verified")
         return None
     title = f"{TITLE}: active rules"
-    markdown, plaintext = render_rules(title, compiled.rule_set, compiled.blocked())
+    dropped = compiled.blocked_dropped()
+    if dropped:
+        binaryninja.log_warn(f"{TITLE}: at least {dropped} more blocked rule use(s) are not listed in the report")
+    markdown, plaintext = render_rules(title, compiled.rule_set, compiled.blocked(), dropped)
     notes = list(warnings) + list(compiled.warnings)
     if notes:
         markdown += "\n## Settings\n\n" + "\n".join(f"- {md_text(line)}" for line in notes) + "\n"

@@ -253,6 +253,7 @@ def test_ci_runs_every_os_and_python_version():
     ci = _raw(os.path.join(".github", "workflows", "ci.yml")).decode("utf-8")
     assert "fail-fast: false" in ci
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()  # GitHub's scarce macOS runners get cancelled under load
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
 

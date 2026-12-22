@@ -102,11 +102,13 @@ def normalize_config(raw: Any) -> Tuple[EngineConfig, Tuple[str, ...]]:
         elif name not in packs:
             packs.append(name)
     rules: List[str] = []
-    for text in _strings(raw, "userRules", (), warnings):
+    user_rules = _strings(raw, "userRules", (), warnings)
+    for index, text in enumerate(user_rules):
         if not text.strip():
             continue
         if len(rules) >= MAX_RULES:
-            warnings.append(f"userRules: more than {MAX_RULES} rules, the rest are ignored")
+            ignored = sum(1 for rest in user_rules[index:] if rest.strip())
+            warnings.append(f"userRules: more than {MAX_RULES} rules, at least {ignored} rule(s) ignored")
             break
         if len(text) > MAX_TEXT_LENGTH:
             warnings.append(f"userRules: a rule longer than {MAX_TEXT_LENGTH} characters was ignored")
