@@ -217,3 +217,13 @@ def test_readme_license_section_and_third_party_notices():
     # both upstream license texts are reproduced in full
     assert notices.count("Permission is hereby granted, free of charge") == 2
     assert notices.count("THE SOFTWARE IS PROVIDED \"AS IS\"") == 2
+
+
+def test_plugin_json_byte_format():
+    """UTF-8 without BOM, LF, 2-space indent, ensure_ascii=False and a trailing newline, byte for byte."""
+    with open(os.path.join(ROOT, "plugin.json"), "rb") as handle:
+        raw = handle.read()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    assert b"\r" not in raw and raw.endswith(b"\n") and not raw.endswith(b"\n\n")
+    data = json.loads(raw.decode("utf-8"))
+    assert raw == (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")

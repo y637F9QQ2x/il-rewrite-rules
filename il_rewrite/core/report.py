@@ -24,6 +24,7 @@ __all__ = [
     "AnalysisSummary",
     "ReportContext",
     "MAX_REPORT_ROWS",
+    "limit_notes",
     "md_text",
     "md_code",
     "md_address",
@@ -70,6 +71,41 @@ class AnalysisSummary:
     functions_without_il: int = 0
     #: Findings that look through single-use temporaries (SSA forwarding).
     forwarded: int = 0
+    #: The total finding limit of one run that stopped it (0: not reached).  ``truncated`` is then true too.
+    total_limit: int = 0
+    #: Functions not analysed because the run stopped at ``total_limit``.
+    not_reached: int = 0
+    #: Functions whose analysis stopped at the per-function finding limit.
+    function_limited: Tuple[str, ...] = ()
+    #: Functions whose analysis stopped at the IL node limit (the rest of each was not analysed).
+    node_limited: Tuple[str, ...] = ()
+
+
+def _limit_lines(summary: AnalysisSummary) -> List[Tuple[str, List[str]]]:
+    """``(bullet, sub-bullets)`` saying which limit made ``summary`` incomplete."""
+    if not summary.truncated:
+        return []
+    lines: List[Tuple[str, List[str]]] = []
+    if summary.total_limit:
+        text = f"finding limit reached: the run stopped at {summary.total_limit} finding(s)"
+        if summary.not_reached:
+            text += f"; {summary.not_reached} function(s) were not analysed"
+        lines.append((text, []))
+    if summary.function_limited:
+        lines.append((f"finding limit reached in {len(summary.function_limited)} function(s): the rest of each was "
+                      "not analysed", _listed(summary.function_limited, "function(s)")))
+    if summary.node_limited:
+        lines.append((f"IL node limit reached in {len(summary.node_limited)} function(s): the rest of each was not "
+                      "analysed", _listed(summary.node_limited, "function(s)")))
+    return lines or [("finding limit reached", [])]
+
+
+def limit_notes(summary: AnalysisSummary) -> List[str]:
+    """One line per limit that made ``summary`` incomplete, function names included (empty when complete)."""
+    notes = []
+    for line, nested in _limit_lines(summary):
+        notes.append(f"{line} ({', '.join(nested)})" if nested else line)
+    return notes
 
 
 @dataclass(frozen=True)
@@ -189,10 +225,10 @@ def render_findings(
     status = []
     if summary.cancelled:
         status.append("cancelled before completion")
-    if summary.truncated:
-        status.append("finding limit reached")
+    # An incomplete run found at least this many: the analysis stopped at a limit.
     header = (
-        f"{summary.findings} simplification(s) in {summary.functions} function(s); "
+        ("at least " if summary.truncated else "")
+        + f"{summary.findings} simplification(s) in {summary.functions} function(s); "
         f"{summary.expressions} expression(s) examined"
     )
     extras = []
@@ -214,6 +250,7 @@ def render_findings(
     md.extend([md_text(header) + ".", ""])
     text.append(header + ".")
     bullets: List[Tuple[str, List[str]]] = [(line, []) for line in extras + status]
+    bullets.extend(_limit_lines(summary))
     if context is not None:
         bullets.extend(_context_lines(summary, context))
     for line, nested in bullets:

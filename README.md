@@ -394,7 +394,17 @@ hand.
   pointer field and array reads count as loads).
 * The rewrite log of **Show IL Rewrites Applied to Current Function** is kept
   in memory for the session; after a restart it fills again as functions are
-  analysed.
+  analysed. It keeps the first 2,000 rewrites of a function (the report and
+  a log warning give the real number) and the record of at most 20,000
+  functions; past that the oldest record is dropped, with a log warning, and
+  the report for that function says so.
+* The Find commands stop at 5,000 findings in one function and at 50,000
+  findings in one run; an HLIL analysis stops after 500,000 IL nodes of one
+  function. A run that stops at a limit reports its counts as "at least",
+  names the limit and the functions it cut short, and logs a warning;
+  Export Last Findings repeats that note (the exported file itself has the
+  same format). A report table lists at most 2,000 rows and says how many
+  more were not shown.
 * A rule may list at most 16 widths after `@`.
 * Verifying the user and file rules of one load is bounded by a work budget
   of check steps (draws of inputs and evaluations of both sides). It is

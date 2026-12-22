@@ -38,6 +38,7 @@ from .core.report import (
     ReportContext,
     findings_csv,
     findings_json,
+    limit_notes,
     md_text,
     render_findings,
     render_rules,
@@ -101,6 +102,8 @@ ACTIVITY_TITLE = "IL Rewrite Rules: simplify MLIL"
 WORKFLOW_NAMES = ("core.function.metaAnalysis", "core.function.objectiveC")
 WORKFLOW_ANCHOR = "core.function.generateMediumLevelIL"
 MAX_TOTAL_FINDINGS = 50_000
+#: A Find run that comments at least this many functions shows which one it is commenting.
+WRITE_PROGRESS_MIN_FUNCTIONS = 64
 #: Seconds the workflow activity, on an analysis thread, waits for rules to be verified before it goes on
 #: with the rules verified so far (see :func:`activity_action`).
 ACTIVITY_COMPILE_SECONDS = 5.0
@@ -445,41 +448,84 @@ def _view_key(bv: Any) -> Any:
 
 
 class RewriteLog:
-    """What the workflow activity rewrote, per function (in memory, for this session; thread-safe)."""
+    """What the workflow activity rewrote, per function (in memory, for this session; thread-safe).
+
+    At most :data:`MAX_ENTRIES` rewrites are kept per function, together with
+    the real number (:meth:`total`).  Past :data:`MAX_FUNCTIONS` functions the
+    record of the oldest one is dropped; :meth:`dropped` then says so (up to
+    :data:`MAX_DROPPED` such functions are remembered), so the report does not
+    claim that nothing was rewritten there.
+    """
 
     MAX_FUNCTIONS = 20_000
     MAX_ENTRIES = 2_000
+    MAX_DROPPED = 100_000
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: Dict[Tuple[Any, int], Tuple[Tuple[int, str, str, Tuple[str, ...]], ...]] = {}
+        self._totals: Dict[Tuple[Any, int], int] = {}
+        self._dropped: Dict[Tuple[Any, int], None] = {}
+        self._warned = False
 
     def record(self, bv: Any, start: int, entries: Sequence[Tuple[int, str, str, Tuple[str, ...]]]) -> bool:
         """Remember ``entries`` for a function; ``True`` when they differ from what was recorded before."""
         key = (_view_key(bv), start)
+        total = len(entries)
         items = tuple(entries[: self.MAX_ENTRIES])
+        evicted = False
         with self._lock:
             previous = self._entries.get(key)
+            previous_total = self._totals.get(key, 0)
+            self._dropped.pop(key, None)
             if not items:
                 self._entries.pop(key, None)
+                self._totals.pop(key, None)
                 return previous is not None
             if previous is None and len(self._entries) >= self.MAX_FUNCTIONS:
-                self._entries.pop(next(iter(self._entries)))
+                oldest = next(iter(self._entries))
+                self._entries.pop(oldest)
+                self._totals.pop(oldest, None)
+                if len(self._dropped) >= self.MAX_DROPPED:
+                    self._dropped.pop(next(iter(self._dropped)))
+                self._dropped[oldest] = None
+                evicted, self._warned = not self._warned, True
             self._entries[key] = items
-            return previous != items
+            self._totals[key] = total
+            changed = previous != items or previous_total != total
+        if evicted:
+            binaryninja.log_warn(
+                f"{TITLE}: the session record of IL rewrites is full ({self.MAX_FUNCTIONS} functions); the records "
+                "of the oldest functions are dropped (reanalyze a function to record its rewrites again)"
+            )
+        return changed
 
     def entries(self, bv: Any, start: int) -> Tuple[Tuple[int, str, str, Tuple[str, ...]], ...]:
+        """The rewrites kept for a function (at most :data:`MAX_ENTRIES`)."""
         with self._lock:
             return self._entries.get((_view_key(bv), start), ())
+
+    def total(self, bv: Any, start: int) -> int:
+        """How many rewrites were recorded for a function, including those beyond :data:`MAX_ENTRIES`."""
+        with self._lock:
+            return self._totals.get((_view_key(bv), start), 0)
+
+    def dropped(self, bv: Any, start: int) -> bool:
+        """Whether the record of a function was dropped because the session record was full."""
+        with self._lock:
+            return (_view_key(bv), start) in self._dropped
 
     def count(self, bv: Any, starts: Sequence[int]) -> int:
         view = _view_key(bv)
         with self._lock:
-            return sum(len(self._entries.get((view, start), ())) for start in starts)
+            return sum(self._totals.get((view, start), 0) for start in starts)
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._totals.clear()
+            self._dropped.clear()
+            self._warned = False
 
 
 REWRITES = RewriteLog()
@@ -493,22 +539,35 @@ class _LastFindings:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._items: Dict[Any, Tuple[str, Tuple[Finding, ...]]] = {}
+        self._notes: Dict[Any, Tuple[str, ...]] = {}
 
-    def store(self, bv: Any, title: str, findings: Sequence[Finding]) -> None:
+    def store(self, bv: Any, title: str, findings: Sequence[Finding], notes: Sequence[str] = ()) -> None:
+        """Remember the findings of a report; ``notes`` say why they are incomplete (a limit stopped the run)."""
         key = _view_key(bv)
         with self._lock:
             self._items.pop(key, None)
+            self._notes.pop(key, None)
             if len(self._items) >= self.LIMIT:
-                self._items.pop(next(iter(self._items)))
+                oldest = next(iter(self._items))
+                self._items.pop(oldest)
+                self._notes.pop(oldest, None)
             self._items[key] = (title, tuple(findings))
+            if notes:
+                self._notes[key] = tuple(notes)
 
     def get(self, bv: Any) -> Optional[Tuple[str, Tuple[Finding, ...]]]:
         with self._lock:
             return self._items.get(_view_key(bv))
 
+    def notes(self, bv: Any) -> Tuple[str, ...]:
+        """Why the stored findings of ``bv`` are incomplete (empty when they are complete)."""
+        with self._lock:
+            return self._notes.get(_view_key(bv), ())
+
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
+            self._notes.clear()
 
 
 LAST_FINDINGS = _LastFindings()
@@ -585,6 +644,8 @@ class SimplifyTask(BackgroundTaskThread):
         self.findings: List[Finding] = []
         self.summary = AnalysisSummary()
         self.annotated = 0
+        #: Cancel was pressed while comments were written (the analysis itself was complete).
+        self.comments_cancelled = False
         self.markdown = ""
         self.plaintext = ""
 
@@ -609,7 +670,9 @@ class SimplifyTask(BackgroundTaskThread):
         analyses = []
         expressions = errors = budget = no_il = forwarded = 0
         cancelled = truncated = False
-        total = 0
+        total = total_limit = 0
+        function_limited: List[str] = []
+        node_limited: List[str] = []
         for index, func in enumerate(functions):
             if self.stopped():
                 cancelled = True
@@ -627,15 +690,22 @@ class SimplifyTask(BackgroundTaskThread):
             forwarded += analysis.forwarded
             total += len(analysis.findings)
             truncated = truncated or analysis.truncated
+            if analysis.truncated:
+                limit = getattr(analysis, "limit", "")
+                (node_limited if limit == adapter.LIMIT_NODES else function_limited).append(
+                    f"{adapter.function_name(func)} at {adapter.function_start(func):#x}")
             if analysis.cancelled:
                 cancelled = True
                 break
             if total >= MAX_TOTAL_FINDINGS:
                 truncated = True
+                total_limit = MAX_TOTAL_FINDINGS
                 break
         findings = sum((len(analysis.findings) for analysis in analyses), 0)
         summary = AnalysisSummary(len(analyses), expressions, findings, errors, budget, truncated, cancelled, no_il,
-                                  forwarded)
+                                  forwarded, total_limit=total_limit,
+                                  not_reached=len(functions) - len(analyses) if total_limit else 0,
+                                  function_limited=tuple(function_limited), node_limited=tuple(node_limited))
         return analyses, summary
 
     def _run(self) -> None:
@@ -656,11 +726,10 @@ class SimplifyTask(BackgroundTaskThread):
                 # A newer version of the plugin owns the comments: report only, and leave its ledger alone.
                 notes.append(f"comments not written: {adapter.NEWER_LEDGER_MESSAGE}")
             else:
-                # The ledger is saved in the same undo group as the comments it lists (as Remove does).
-                with self.bv.undoable_transaction():
-                    for analysis in analyses:
-                        self.annotated += adapter.annotate_function(analysis.function, analysis.findings, ledger)
-                    adapter.save_ledger(self.bv, ledger)
+                written = self._write_comments(analyses, ledger)
+                if written < len(analyses):
+                    self.comments_cancelled = True
+                    notes.append(f"comments written for {written} of {len(analyses)} function(s) (cancelled)")
         self.findings = [finding for analysis in analyses for finding in analysis.findings]
         starts = [adapter.function_start(analysis.function) for analysis in analyses]
         context = _context(
@@ -669,13 +738,43 @@ class SimplifyTask(BackgroundTaskThread):
             annotate_requested=bool(annotate), workflow_rewrites=REWRITES.count(self.bv, starts),
         )
         self.markdown, self.plaintext = render_findings(self.title, self.findings, self.summary, context=context)
-        LAST_FINDINGS.store(self.bv, self.title, self.findings)
+        limits = limit_notes(self.summary)
+        LAST_FINDINGS.store(self.bv, self.title, self.findings, limits)
         if self.report:
             _report(self.bv, self.title, self.markdown, self.plaintext)
         binaryninja.log_info(
             f"{TITLE}: {len(self.findings)} simplification(s) in {len(analyses)} function(s)"
             + (" (cancelled)" if self.summary.cancelled else "")
+            + (" (writing comments cancelled)" if self.comments_cancelled else "")
         )
+        if limits:
+            binaryninja.log_warn(
+                f"{TITLE}: {self.title}: the results are incomplete, at least {len(self.findings)} simplification(s): "
+                + "; ".join(limits)
+            )
+
+    def _write_comments(self, analyses: Sequence[Any], ledger: Any) -> int:
+        """Comment the findings of each analysis in one undo group; the number of functions done.
+
+        Cancel is polled before each function: the comments already written
+        stay, and the ledger that lists them is saved in the same undo group
+        (as Remove does), so one Undo or Remove IL Rewrite Comments removes them.
+        From :data:`WRITE_PROGRESS_MIN_FUNCTIONS` functions on, the progress
+        text names the function being commented.
+        """
+        total = len(analyses)
+        show = total >= WRITE_PROGRESS_MIN_FUNCTIONS
+        done = 0
+        with self.bv.undoable_transaction():
+            for analysis in analyses:
+                if self.stopped():
+                    break
+                if show:
+                    self.report_progress(f"{TITLE}: writing comments, function {done + 1} of {total}")
+                self.annotated += adapter.annotate_function(analysis.function, analysis.findings, ledger)
+                done += 1
+            adapter.save_ledger(self.bv, ledger)
+        return done
 
 
 class VerifyTask(BackgroundTaskThread):
@@ -769,7 +868,7 @@ class TestRuleTask(BackgroundTaskThread):
                                     report_only=True, comments=False)
             markdown, plaintext = render_test(title, self.rule.text, results, self.simplify.findings,
                                               self.simplify.summary, context)
-            LAST_FINDINGS.store(self.bv, title, self.simplify.findings)
+            LAST_FINDINGS.store(self.bv, title, self.simplify.findings, limit_notes(self.simplify.summary))
             _report(self.bv, title, markdown, plaintext)
         except Exception:  # noqa: BLE001
             _log_exception("rule test")
@@ -897,8 +996,19 @@ def cmd_show_rewrites(bv: Any, func: Any) -> List[Finding]:
                 for address, before, after, rules in REWRITES.entries(bv, start)]
     title = f"{TITLE}: IL rewrites in {name}"
     summary = AnalysisSummary(functions=1, findings=len(findings))
-    preamble = ("These expressions were replaced in the MLIL (and so in the HLIL) by the rewrite activity.",)
-    if not findings:
+    preamble: Tuple[str, ...] = (
+        "These expressions were replaced in the MLIL (and so in the HLIL) by the rewrite activity.",)
+    total = REWRITES.total(bv, start)
+    if total > len(findings):
+        note = (f"{total} rewrite(s) were recorded for {name}; the session record keeps the first "
+                f"{len(findings)}, which are listed below.")
+        preamble += (note,)
+        binaryninja.log_warn(f"{TITLE}: {note}")
+    if not findings and REWRITES.dropped(bv, start):
+        preamble = (f"The record of the rewrites in {name} was dropped because the session record of IL rewrites "
+                    f"holds at most {REWRITES.MAX_FUNCTIONS} functions. Reanalyze the function to record its "
+                    "rewrites again.",)
+    elif not findings:
         preamble = (f"No rewrites were recorded for {name} in this session. Use 'Rewrite IL of Current Function' "
                     "to enable the activity for it; rewrites made before Binary Ninja was restarted are not listed "
                     "until the function is analysed again.",)
@@ -1074,23 +1184,40 @@ def _export_rules(bv: Any, task: Any = None) -> Optional[str]:
     return path
 
 
-def cmd_export_findings(bv: Any) -> Optional[str]:
+def cmd_export_findings(bv: Any) -> Optional[CommandTask]:
+    """Export the last findings; ``None`` when there are none or no file was chosen.
+
+    The file is chosen here; building the CSV or JSON text (up to
+    :data:`MAX_TOTAL_FINDINGS` rows) and writing it run in a
+    :class:`CommandTask`, whose ``result`` is the path written, or ``None``.
+    """
     last = LAST_FINDINGS.get(bv)
     if last is None:
         _message("There are no findings to export yet. Run a Find Simplifications command first.")
         return None
     title, findings = last
+    notes = LAST_FINDINGS.notes(bv)
     path = _path(binaryninja.get_save_filename_input("Export findings to (.csv or .json)", "*.csv",
                                                      "il-rewrite-findings.csv"))
     if path is None:
         return None
+    return _start("Export Last Findings", _export_findings, title, findings, notes, path)
+
+
+def _export_findings(title: str, findings: Sequence[Finding], notes: Sequence[str], path: str,
+                     task: Any = None) -> Optional[str]:
     text = findings_json(findings) if path.lower().endswith(".json") else findings_csv(findings)
     try:
         write_text_file(path, text)
     except IlRewriteError as exc:
         binaryninja.show_message_box(TITLE, str(exc), MessageBoxButtonSet.OKButtonSet, MessageBoxIcon.ErrorIcon)
         return None
-    _message(f"Exported {len(findings)} finding(s) of '{title}' to {path}.")
+    message = f"Exported {len(findings)} finding(s) of '{title}' to {path}."
+    if notes:
+        message += (" The run that found them was incomplete, so there are at least that many: "
+                    + "; ".join(notes) + ".")
+        binaryninja.log_warn(f"{TITLE}: exported findings of '{title}' are incomplete: " + "; ".join(notes))
+    _message(message)
     return path
 
 
@@ -1207,6 +1334,11 @@ def activity_action(context: Any) -> None:
                 f"{TITLE}: {rewriter.rewrites} rewrite(s) in {name} "
                 "(Show IL Rewrites Applied to Current Function lists them)"
             )
+            if len(rewriter.log) > REWRITES.MAX_ENTRIES:
+                binaryninja.log_warn(
+                    f"{TITLE}: {len(rewriter.log)} rewrite(s) in {name}; the session record keeps only the first "
+                    f"{REWRITES.MAX_ENTRIES}"
+                )
     except Exception:  # noqa: BLE001 - leave the analysis untouched on any failure
         _log_exception("workflow activity")
 

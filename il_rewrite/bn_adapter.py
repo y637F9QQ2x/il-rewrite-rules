@@ -78,6 +78,8 @@ __all__ = [
     "rewrite_mlil",
     "display_text",
     "MAX_FINDINGS_PER_FUNCTION",
+    "LIMIT_FINDINGS",
+    "LIMIT_NODES",
     "NEWER_LEDGER_MESSAGE",
 ]
 
@@ -85,6 +87,9 @@ MAX_FINDINGS_PER_FUNCTION = 5000
 NEWER_LEDGER_MESSAGE = ("the annotation ledger was written by a newer version of IL Rewrite Rules; update the plugin "
                         "to change or remove its comments")
 _MAX_HLIL_NODES = 500_000
+#: :attr:`FunctionAnalysis.limit` values: the per-function finding limit, or the HLIL node limit, stopped it.
+LIMIT_FINDINGS = "findings"
+LIMIT_NODES = "nodes"
 #: Seconds between two polls of the cancel flag while one expression is being simplified.
 _CANCEL_POLL_SECONDS = 0.05
 _IDENTITY_DEPTH = 6
@@ -857,7 +862,7 @@ def _substitute(expr: Expr, table: Mapping[str, Expr]) -> Expr:
 
 class FunctionAnalysis:
     __slots__ = ("function", "findings", "expressions", "errors", "budget_exhausted", "truncated", "no_il",
-                 "cancelled", "forwarded")
+                 "cancelled", "forwarded", "limit")
 
     def __init__(self, function: Any) -> None:
         self.function = function
@@ -869,6 +874,8 @@ class FunctionAnalysis:
         self.no_il = False
         self.cancelled = False
         self.forwarded = 0
+        #: Why ``truncated`` is set: :data:`LIMIT_FINDINGS` or :data:`LIMIT_NODES` (empty when it is not).
+        self.limit = ""
 
 
 def function_name(func: Any) -> str:
@@ -961,6 +968,7 @@ class _Analyzer:
             self.analysis.forwarded += 1
         if len(self.analysis.findings) >= self.max_findings:
             self.analysis.truncated = True
+            self.analysis.limit = LIMIT_FINDINGS
             return False
         return True
 
@@ -1115,6 +1123,7 @@ def _analyze_hlil(analyzer: _Analyzer, func: Any) -> None:
         visited += 1
         if visited > _MAX_HLIL_NODES:
             analysis.truncated = True  # the rest of the function was not analysed
+            analysis.limit = LIMIT_NODES
             return
         if analyzer.stop():
             return

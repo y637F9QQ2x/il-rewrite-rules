@@ -300,7 +300,7 @@ class TestExportFindings:
         plugin_env.cmd_find_function(bv, bv.functions[0])
         path = tmp_path / name
         bn.queue_response("save_filename", str(path))
-        assert plugin_env.cmd_export_findings(bv) == str(path)
+        assert plugin_env.cmd_export_findings(bv).result == str(path)
         text = path.read_text(encoding="utf-8")
         if name.endswith(".json"):
             assert [row["after"] for row in json.loads(text)] == ["a + b", "0"]
@@ -314,7 +314,7 @@ class TestExportFindings:
         plugin_env.cmd_find_function(bv, bv.functions[0])
         assert plugin_env.cmd_export_findings(bv) is None
         bn.queue_response("save_filename", str(tmp_path / "missing" / "f.csv"))
-        assert plugin_env.cmd_export_findings(bv) is None
+        assert plugin_env.cmd_export_findings(bv).result is None
         assert "cannot write" in bn.MESSAGES[-1][1]
 
 

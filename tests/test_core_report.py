@@ -158,3 +158,29 @@ def test_csv_neutralises_formulas_that_only_opaque_text_can_start():
     rows = _csv_rows(text)
     assert rows[1][3] == "'" + '=HYPERLINK("http://x")(y) ^ 0' and rows[1][4] == "'" + '=HYPERLINK("http://x")(y)'
     assert rows[2][3] == "'\tx" and rows[2][4] == "'\rx"
+
+
+def test_limit_reasons_are_reported_apart():
+    from il_rewrite.core.report import limit_notes
+
+    names = tuple(f"f{i} at {i:#x}" for i in range(12))
+    summary = AnalysisSummary(functions=12, findings=7, truncated=True, total_limit=7, not_reached=3,
+                              function_limited=names[:1], node_limited=names)
+    markdown, text = render_findings("t", [finding()], summary)
+    assert "at least 7 simplification(s) in 12 function(s)" in text
+    assert "- finding limit reached: the run stopped at 7 finding(s); 3 function(s) were not analysed" in text
+    assert "- finding limit reached in 1 function(s): the rest of each was not analysed" in text
+    assert "- IL node limit reached in 12 function(s): the rest of each was not analysed" in text
+    assert "    - f9 at 0x9" in text and "    - ... and 2 more function(s)" in text
+    assert "IL node limit reached" in markdown
+    notes = limit_notes(summary)
+    assert len(notes) == 3 and notes[1].endswith("(f0 at 0x0)")
+    assert limit_notes(AnalysisSummary(findings=1)) == []
+    assert limit_notes(AnalysisSummary(truncated=True)) == ["finding limit reached"]
+
+
+def test_total_limit_without_unreached_functions():
+    summary = AnalysisSummary(functions=1, findings=2, truncated=True, total_limit=2)
+    _, text = render_findings("t", [finding()], summary)
+    assert "- finding limit reached: the run stopped at 2 finding(s)\n" in text
+    assert "were not analysed" not in text

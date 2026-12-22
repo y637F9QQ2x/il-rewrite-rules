@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
 import sys
+import tokenize
 
 import pytest
 
@@ -125,6 +127,58 @@ def test_python_310_syntax(path):
     tree = ast.parse(source)
     for node in ast.walk(tree):
         assert type(node).__name__ not in ("TypeAlias", "TypeVar", "ParamSpec", "TypeVarTuple", "TryStar"), _rel(path)
+
+
+#: Names that do not exist on Python 3.10 (3.11 added the exception groups and ``datetime.UTC``).
+_NEWER_NAMES = {"ExceptionGroup", "BaseExceptionGroup"}
+_STRING_PREFIX = "rRbBuUfF"
+
+
+def _fstring_quote_reuse(source):
+    """``(line, text)`` of strings that reuse an enclosing f-string's quotes (valid only from Python 3.12 on).
+
+    Only Python 3.12 and later tokenize f-strings into parts; on older
+    versions such a string is already a syntax error for ``ast.parse``.
+    """
+    start = getattr(tokenize, "FSTRING_START", None)
+    if start is None:
+        return []
+    end = tokenize.FSTRING_END
+    enclosing = []
+    hits = []
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type in (start, tokenize.STRING):
+            quote = token.string.lstrip(_STRING_PREFIX)
+            if any(quote.startswith(outer) for outer in enclosing):
+                hits.append((token.start[0], token.string))
+            if token.type == start:
+                enclosing.append(quote)
+        elif token.type == end and enclosing:
+            enclosing.pop()
+    return hits
+
+
+@pytest.mark.parametrize("path", ALL_FILES, ids=_rel)
+def test_python_310_names_and_fstrings(path):
+    with open(path, encoding="utf-8") as handle:
+        source = handle.read()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name):
+            assert node.id not in _NEWER_NAMES, (node.id, _rel(path))
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            assert (node.value.id, node.attr) != ("datetime", "UTC"), _rel(path)
+        elif isinstance(node, ast.ImportFrom) and node.module == "datetime":
+            assert "UTC" not in {alias.name for alias in node.names}, _rel(path)
+    assert _fstring_quote_reuse(source) == [], _rel(path)
+
+
+@pytest.mark.skipif(not hasattr(tokenize, "FSTRING_START"), reason="f-strings are tokenized in parts from 3.12 on")
+def test_fstring_quote_reuse_is_detected():
+    nested = 'f"{x["k"]}"\n'
+    assert _fstring_quote_reuse(nested) == [(1, '"k"')]
+    assert _fstring_quote_reuse("f'{x[\"k\"]}'\n") == []
+    assert _fstring_quote_reuse('f"""{x["k"]}"""\n') == []
+    assert _fstring_quote_reuse('f"{f"{y}"}"\n') == [(1, 'f"')]
 
 
 @pytest.mark.parametrize("path", [p for p in PACKAGE_FILES if os.path.basename(p) != "__init__.py" or os.path.dirname(p) == CORE], ids=_rel)
