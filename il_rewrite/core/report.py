@@ -87,7 +87,7 @@ def _limit_lines(summary: AnalysisSummary) -> List[Tuple[str, List[str]]]:
         return []
     lines: List[Tuple[str, List[str]]] = []
     if summary.total_limit:
-        text = f"finding limit reached: the run stopped at {summary.total_limit} finding(s)"
+        text = f"finding limit reached: the run stopped after reaching the limit of {summary.total_limit} finding(s)"
         if summary.not_reached:
             text += f"; {summary.not_reached} function(s) were not analysed"
         lines.append((text, []))
@@ -169,7 +169,8 @@ def md_address(address: int, links: bool = True) -> str:
 
 
 def _listed(items: Sequence[str], what: str) -> List[str]:
-    shown = list(items[:_MAX_LISTED])
+    # Names come from the binary: clip them (no line breaks, bounded length) for logs and plain text too.
+    shown = [_clip(item) for item in items[:_MAX_LISTED]]
     if len(items) > _MAX_LISTED:
         shown.append(f"... and {len(items) - _MAX_LISTED} more {what}")
     return shown

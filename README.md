@@ -398,9 +398,10 @@ hand.
   a log warning give the real number) and the record of at most 20,000
   functions; past that the oldest record is dropped, with a log warning, and
   the report for that function says so.
-* The Find commands stop at 5,000 findings in one function and at 50,000
-  findings in one run; an HLIL analysis stops after 500,000 IL nodes of one
-  function. A run that stops at a limit reports its counts as "at least",
+* The Find commands stop at 5,000 findings in one function, and a run stops
+  once a function brings its total to 50,000 findings or more (functions
+  after it are not analysed); an HLIL analysis stops after 500,000 IL nodes
+  of one function. A run that stops at a limit reports its counts as "at least",
   names the limit and the functions it cut short, and logs a warning;
   Export Last Findings repeats that note (the exported file itself has the
   same format). A report table lists at most 2,000 rows and says how many

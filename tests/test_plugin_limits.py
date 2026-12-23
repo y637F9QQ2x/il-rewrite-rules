@@ -75,7 +75,8 @@ class TestLimitReporting:
         assert summary.total_limit == 3 and summary.not_reached == 1
         report = bv.reports[-1][2]
         assert "at least 4 simplification(s) in 2 function(s)" in report
-        assert "finding limit reached: the run stopped at 3 finding(s); 1 function(s) were not analysed" in report
+        assert ("finding limit reached: the run stopped after reaching the limit of 3 finding(s); 1 function(s) were "
+                "not analysed") in report
         assert any("results are incomplete, at least 4 simplification(s)" in text for text in warnings())
         assert plugin_env.LAST_FINDINGS.notes(bv)
 
@@ -116,6 +117,55 @@ class TestLimitReporting:
         assert plugin_env.LAST_FINDINGS.notes(bv) == () and "at least" not in bv.reports[-1][2]
         assert not any("incomplete" in text for text in warnings())
 
+    def test_total_limit_reached_by_the_last_function_is_a_complete_run(self, plugin_env, monkeypatch):
+        monkeypatch.setattr(plugin_env, "MAX_TOTAL_FINDINGS", 6)
+        bv = make_view(functions=3)
+        task = plugin_env.cmd_find_all(bv)
+        summary = task.summary
+        assert summary.functions == 3 and summary.findings == 6
+        assert not summary.truncated and summary.total_limit == 0 and summary.not_reached == 0
+        report = bv.reports[-1][2]
+        assert "at least" not in report and "finding limit reached" not in report
+        assert plugin_env.LAST_FINDINGS.notes(bv) == ()
+        assert not any("incomplete" in text for text in warnings())
+
+    def test_total_limit_passed_by_the_last_function_is_a_complete_run(self, plugin_env, monkeypatch):
+        monkeypatch.setattr(plugin_env, "MAX_TOTAL_FINDINGS", 5)
+        bv = make_view(functions=3)
+        summary = plugin_env.cmd_find_all(bv).summary
+        assert summary.functions == 3 and summary.findings == 6 and not summary.truncated
+        assert plugin_env.LAST_FINDINGS.notes(bv) == ()
+
+    def test_total_limit_wording_does_not_claim_an_exact_stop(self, plugin_env, monkeypatch):
+        monkeypatch.setattr(plugin_env, "MAX_TOTAL_FINDINGS", 3)
+        bv = make_view(functions=3)
+        plugin_env.cmd_find_all(bv)
+        report = bv.reports[-1][2]
+        assert "at least 4 simplification(s) in 2 function(s)" in report
+        assert "the run stopped at 3 finding(s)" not in report
+        assert "the run stopped after reaching the limit of 3 finding(s)" in report
+
+    def test_hostile_function_name_in_limit_notes_is_clipped(self, plugin_env, monkeypatch):
+        real = adapter.analyze_function
+
+        def limited(*args, **kwargs):
+            kwargs["max_findings"] = 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, "analyze_function", limited)
+        bv = bn.BinaryView(b"\x00" * 0x1000, start=0x1000)
+        name = "f\nIL Rewrite Rules: all good, 0 simplification(s)\n" + "A" * 100000
+        bv.add_function(0x1000, name, build(MBA, address=0x1000).mlil)
+        plugin_env.cmd_find_all(bv)
+        notes = plugin_env.LAST_FINDINGS.notes(bv)
+        assert notes and all("\n" not in note and len(note) < 1000 for note in notes)
+        limit_warnings = [text for text in warnings() if "incomplete" in text]
+        assert limit_warnings and all("\n" not in text and len(text) < 2000 for text in limit_warnings)
+        plaintext = bv.reports[-1][2]
+        assert "finding limit reached in 1 function(s)" in plaintext
+        assert all(len(line) < 2000 for line in plaintext.split("\n"))
+        assert "\nIL Rewrite Rules: all good" not in plaintext
+
 
 class TestExportTask:
     def test_runs_in_a_task_and_notes_an_incomplete_run(self, plugin_env, monkeypatch, tmp_path):
@@ -137,6 +187,25 @@ class TestExportTask:
         bn.queue_response("save_filename", str(tmp_path / "f.csv"))
         plugin_env.cmd_export_findings(bv)
         assert "at least" not in bn.MESSAGES[-1][1]
+
+    def test_cancel_before_the_write_writes_nothing(self, plugin_env, monkeypatch, tmp_path):
+        bv = make_view()
+        plugin_env.cmd_find_function(bv, bv.functions[0])
+        real = plugin_env.findings_csv
+
+        def build_then_cancel(findings):
+            bn.BackgroundTaskThread.started[-1].cancel()
+            return real(findings)
+
+        monkeypatch.setattr(plugin_env, "findings_csv", build_then_cancel)
+        path = tmp_path / "f.csv"
+        bn.queue_response("save_filename", str(path))
+        messages = len(bn.MESSAGES)
+        task = plugin_env.cmd_export_findings(bv)
+        assert isinstance(task, plugin_env.CommandTask) and task.result is None
+        assert not path.exists()
+        assert len(bn.MESSAGES) == messages  # no "Exported ..." message
+        assert any("export" in text.lower() and "cancelled" in text for level, text, _ in bn.LOG if level == "info")
 
     def test_store_keeps_notes_per_view_and_evicts_them(self, plugin_env):
         store = plugin_env._LastFindings()
@@ -168,6 +237,16 @@ class TestRewriteLogCaps:
         shown = plugin_env.cmd_show_rewrites(bv, func)
         assert len(shown) == 1
         assert "2 rewrite(s) were recorded for sub_1000; the session record keeps the first 1" in bv.reports[-1][2]
+
+    def test_show_rewrites_header_counts_every_recorded_rewrite(self, plugin_env, monkeypatch):
+        monkeypatch.setattr(plugin_env.REWRITES, "MAX_ENTRIES", 1)
+        bv = make_view()
+        func = bv.functions[0]
+        plugin_env.activity_action(bn.AnalysisContext(func, func.mlil))
+        plugin_env.cmd_show_rewrites(bv, func)
+        report = bv.reports[-1][2]
+        assert "2 simplification(s) in 1 function(s)" in report
+        assert "1 simplification(s) in 1 function(s)" not in report
 
     def test_dropped_record_is_not_reported_as_no_rewrites(self, plugin_env, monkeypatch):
         monkeypatch.setattr(plugin_env.REWRITES, "MAX_FUNCTIONS", 1)

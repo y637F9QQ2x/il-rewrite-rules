@@ -697,7 +697,8 @@ class SimplifyTask(BackgroundTaskThread):
             if analysis.cancelled:
                 cancelled = True
                 break
-            if total >= MAX_TOTAL_FINDINGS:
+            # The limit stops the run only when functions remain: a run that reaches it on its last function is complete.
+            if total >= MAX_TOTAL_FINDINGS and index + 1 < len(functions):
                 truncated = True
                 total_limit = MAX_TOTAL_FINDINGS
                 break
@@ -995,10 +996,11 @@ def cmd_show_rewrites(bv: Any, func: Any) -> List[Finding]:
     findings = [Finding(name, start, address, before, after, tuple(rules))
                 for address, before, after, rules in REWRITES.entries(bv, start)]
     title = f"{TITLE}: IL rewrites in {name}"
-    summary = AnalysisSummary(functions=1, findings=len(findings))
+    total = REWRITES.total(bv, start)
+    # The header counts every recorded rewrite; the table lists the ones the session record kept.
+    summary = AnalysisSummary(functions=1, findings=max(total, len(findings)))
     preamble: Tuple[str, ...] = (
         "These expressions were replaced in the MLIL (and so in the HLIL) by the rewrite activity.",)
-    total = REWRITES.total(bv, start)
     if total > len(findings):
         note = (f"{total} rewrite(s) were recorded for {name}; the session record keeps the first "
                 f"{len(findings)}, which are listed below.")
@@ -1207,6 +1209,9 @@ def cmd_export_findings(bv: Any) -> Optional[CommandTask]:
 def _export_findings(title: str, findings: Sequence[Finding], notes: Sequence[str], path: str,
                      task: Any = None) -> Optional[str]:
     text = findings_json(findings) if path.lower().endswith(".json") else findings_csv(findings)
+    if task is not None and task.cancelled:
+        binaryninja.log_info(f"{TITLE}: Export Last Findings was cancelled; {path} was not written")
+        return None
     try:
         write_text_file(path, text)
     except IlRewriteError as exc:

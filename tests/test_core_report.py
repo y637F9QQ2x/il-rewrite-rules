@@ -168,7 +168,8 @@ def test_limit_reasons_are_reported_apart():
                               function_limited=names[:1], node_limited=names)
     markdown, text = render_findings("t", [finding()], summary)
     assert "at least 7 simplification(s) in 12 function(s)" in text
-    assert "- finding limit reached: the run stopped at 7 finding(s); 3 function(s) were not analysed" in text
+    assert ("- finding limit reached: the run stopped after reaching the limit of 7 finding(s); 3 function(s) were "
+            "not analysed") in text
     assert "- finding limit reached in 1 function(s): the rest of each was not analysed" in text
     assert "- IL node limit reached in 12 function(s): the rest of each was not analysed" in text
     assert "    - f9 at 0x9" in text and "    - ... and 2 more function(s)" in text
@@ -179,8 +180,21 @@ def test_limit_reasons_are_reported_apart():
     assert limit_notes(AnalysisSummary(truncated=True)) == ["finding limit reached"]
 
 
+def test_listed_names_are_clipped_in_notes_and_plain_text():
+    from il_rewrite.core.report import limit_notes
+
+    hostile = "f\nfake line\r\n" + "A" * 100000 + " at 0x0"
+    summary = AnalysisSummary(functions=1, findings=1, truncated=True, function_limited=(hostile,))
+    notes = limit_notes(summary)
+    assert len(notes) == 1 and "\n" not in notes[0] and "\r" not in notes[0] and len(notes[0]) < 500
+    markdown, text = render_findings("t", [finding()], summary)
+    nested = [line for line in text.split("\n") if line.startswith("    - ")]
+    assert len(nested) == 1 and len(nested[0]) < 320 and nested[0].endswith("...")
+    assert "\nfake line" not in text and "\nfake line" not in markdown
+
+
 def test_total_limit_without_unreached_functions():
     summary = AnalysisSummary(functions=1, findings=2, truncated=True, total_limit=2)
     _, text = render_findings("t", [finding()], summary)
-    assert "- finding limit reached: the run stopped at 2 finding(s)\n" in text
+    assert "- finding limit reached: the run stopped after reaching the limit of 2 finding(s)\n" in text
     assert "were not analysed" not in text
