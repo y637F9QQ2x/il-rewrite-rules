@@ -20,18 +20,18 @@ prove rules with an SMT solver (see "Equivalence checking").
 
 ## Quick start
 
-1. **Plugins > IL Rewrite Rules > Find Simplifications in Current Function**
+1. `Plugins > IL Rewrite Rules > Find Simplifications in Current Function`
    shows what the active rules would simplify. Nothing in the IL changes.
-2. **Rewrite IL of Current Function** turns the rewrite activity on for that
+2. Rewrite IL of Current Function turns the rewrite activity on for that
    function and reanalyzes it; its MLIL and HLIL then show the simplified
-   expressions. **Show IL Rewrites Applied to Current Function** lists what
-   was replaced, and **Restore Original IL of Current Function** undoes it.
+   expressions. Show IL Rewrites Applied to Current Function lists what was
+   replaced, and Restore Original IL of Current Function undoes it.
 3. Add your own rules in Settings (`il_rewrite.userRules`) or in a rules file
-   (`il_rewrite.rulesFile`), then run **Reanalyze with Current Rules**.
+   (`il_rewrite.rulesFile`), then run Reanalyze with Current Rules.
 
 ## Commands
 
-All commands are under **Plugins > IL Rewrite Rules**.
+All commands are under `Plugins > IL Rewrite Rules`.
 
 | Command | What it does |
 | --- | --- |
@@ -50,20 +50,20 @@ All commands are under **Plugins > IL Rewrite Rules**.
 | Export Last Findings... | Saves the findings of the last Find or Test report as CSV, or as JSON when the file name ends in `.json`. The `forwarded` column is `true` for findings that look through single-use temporaries: their `before` expression has those temporaries substituted and does not occur in the IL as written. |
 | Remove IL Rewrite Comments | Removes the comment lines this plugin wrote (they start with `[il-rewrite]`). Your own comment text is kept. It runs in a cancellable background task; comments it did not reach stay recorded, so running it again removes them. |
 
-The Find commands never change the IL. Their report says so at the top, says
-how many rules are active, lists rejected rules and settings problems, and
-links every address and function name: click one to navigate to it. Comments
-are written in one undoable transaction, and the report says how many were
-written. A later run replaces the old lines, and the addresses are kept in
-the view metadata (`il_rewrite.state`) so that Remove IL Rewrite Comments can
-find them again. Addresses that earlier releases kept under
-`il_rewrite.annotations` are still read, and are moved to `il_rewrite.state`
-the next time the list is saved. A cancelled run writes no comments. If that
-metadata was written by a newer version of the plugin, it is left alone: the
-Find commands report without writing comments, Remove IL Rewrite Comments
-changes nothing, and the log says to update the plugin.
+The Find report states at the top that the IL was not changed, says how many
+rules are active, lists rejected rules and settings problems, and links every
+address and function name: click one to navigate to it. Comments are written
+in one undoable transaction, and the report says how many were written. A
+later run replaces the old lines, and the addresses are kept in the view
+metadata (`il_rewrite.state`) so that Remove IL Rewrite Comments can find them
+again. Addresses that earlier releases kept under `il_rewrite.annotations` are
+still read, and are moved to `il_rewrite.state` the next time the list is
+saved. A cancelled run writes no comments. If that metadata was written by a
+newer version of the plugin, it is left alone: the Find commands report
+without writing comments, Remove IL Rewrite Comments changes nothing, and the
+log says to update the plugin.
 
-If the rewrite activity already ran on a function, the Find commands analyse
+If the rewrite activity already ran on a function, the Find commands analyze
 the rewritten MLIL, and their report says how many expressions the activity
 had changed.
 
@@ -72,10 +72,10 @@ had changed.
 The plugin adds a workflow activity named `analysis.plugins.ilRewriteRules`
 right after `core.function.generateMediumLevelIL`. It is added to
 `core.function.metaAnalysis` and, if present, `core.function.objectiveC`. The
-activity is **disabled by default**. Binary Ninja creates a control setting
-named after the activity. Enable it for one function with **Rewrite IL of
-Current Function** (or the function's *Function Analysis* menu), or for a
-whole binary in Settings.
+activity is disabled by default. Binary Ninja creates a control setting named
+after the activity. Enable it for one function with Rewrite IL of Current
+Function (or the function's *Function Analysis* menu), or for a whole binary
+in Settings.
 
 When it runs, the activity copies the function's MLIL with `translate`. Every
 value expression that the active rules change is emitted in its simplified
@@ -90,16 +90,15 @@ gets the size its statement expects, and a constant computed from a pointer
 is emitted as a pointer, so HLIL keeps data references. If any exception
 occurs, the original MLIL is kept and an error is logged.
 
-Every rewrite is recorded for the session (see **Show IL Rewrites Applied to
-Current Function**), and the log gets one line per function that changed.
-The activity reads the rules when a function is analysed. It runs on an
-analysis thread, so it waits up to about 5 seconds for user and file rules
-to be verified. If that takes longer, it applies only the rules verified by
-then (and the bundled packs) and logs a warning; **Reanalyze with Current
-Rules**, or a Find, Show, Verify or Export command, verifies the rest. After
-you change rules, run **Reanalyze with Current Rules**: it verifies the rules
-first and then reanalyzes every function. Reanalyzing a single function also
-picks up the new rules, but only those verified within that wait.
+Every rewrite is recorded for the session (see Show IL Rewrites Applied to
+Current Function), and the log gets one line per function that changed. The
+activity reads the rules when a function is analyzed. It runs on an analysis
+thread, so it waits up to about 5 seconds for user and file rules to be
+verified. If that takes longer, it applies only the rules verified by then
+(and the bundled packs) and logs a warning; Reanalyze with Current Rules, or a
+Find, Show, Verify or Export command, verifies the rest. After a rule change,
+reanalyzing a single function picks up the new rules, but only those verified
+within that wait.
 
 ### Looking through temporaries
 
@@ -164,9 +163,9 @@ for a variable of that name.
 `where` conditions are evaluated at the matched width over the constants the
 pattern bound. They follow C precedence like the rest of the language, so
 write `(?a ^ ?b) == 0`, not `?a ^ ?b == 0` (which is `?a ^ (?b == 0)`; Show
-Active Rules prints the parentheses it actually uses). Constant parts of a replacement (`?a + ?b`, `log2(?c)`,
-`W - 1`) are always evaluated when the rule fires, whatever
-`il_rewrite.foldConstants` says.
+Active Rules prints the parentheses it actually uses). Constant parts of a
+replacement (`?a + ?b`, `log2(?c)`, `W - 1`) are always evaluated when the
+rule fires, whatever `il_rewrite.foldConstants` says.
 
 The double-precision, carry, bit-test, field and split forms are written with
 the same expansion the plugin uses for the MLIL operations of those names:
@@ -176,9 +175,10 @@ the same expansion the plugin uses for the MLIL operations of those names:
 `split.q(h, l)` is `(zx.q(h) << 32) | zx.q(l)`. So rules see through those
 operations, and the checker verifies them exactly.
 
-Matching rules:
+### Matching
 
-* A wildcard that occurs twice must match structurally equal sub-expressions.
+* A wildcard that occurs twice must match the same sub-expression tree at both
+  places.
 * For ADD, MUL, AND, OR, XOR, `==` and `!=`, the operands are tried in both
   orders, with backtracking. So `?x ^ ?y` matches `b ^ a`, and the MBA pattern
   above matches all 16 orderings of its operands.
@@ -201,27 +201,31 @@ Matching rules:
   rewrite that would change the expression's width, or build operands of
   mismatched widths, is discarded.
 
-Statement patterns: a store pattern (`[?a].d = ?v`) or a call pattern
-(`call(?f, ?x)`) is matched against whole store and call statements, and the
-rewrite activity re-emits them. A phi pattern (`phi(?a, ?a) => ?a`) is matched
-against the SSA form's phi statements in reports only; phis do not exist in
-the MLIL the activity rewrites.
+### Statement patterns
 
-Rules file: UTF-8 text with one rule per line. Blank lines and lines starting
-with `#` are ignored. Bad lines are reported with their line number and
-skipped. A rule identical to an active one (same name and text, as in a file
-written by Export Rules with the bundled packs) is skipped silently.
+A store pattern (`[?a].d = ?v`) or a call pattern (`call(?f, ?x)`) is matched
+against whole store and call statements, and the rewrite activity re-emits
+them. A phi pattern (`phi(?a, ?a) => ?a`) is matched against the SSA form's
+phi statements in reports only; phis do not exist in the MLIL the activity
+rewrites.
+
+### Rules file
+
+A rules file is UTF-8 text with one rule per line. Blank lines and lines
+starting with `#` are ignored. Bad lines are reported with their line number
+and skipped. A rule identical to an active one (same name and text, as in a
+file written by Export Rules with the bundled packs) is skipped silently.
 
 ## Termination
 
-A rule is *shrinking* if every instance of its replacement is smaller than
-the matched instance of each spelling of its pattern: it has fewer nodes, or
-as many nodes and fewer unary operations (so `-~?x => ?x + 1` is shrinking).
-A constant part of the replacement counts as one node. This is checked
+A rule is *shrinking* if every instance of its replacement is smaller than the
+matched instance of each spelling of its pattern: it has fewer nodes, or as
+many nodes and fewer unary operations (so `-~?x => ?x + 1` is shrinking). A
+constant part of the replacement counts as one node. This is checked
 statically, and every rewrite with a shrinking rule decreases the pair (node
 count, unary-operation count) of the expression. All bundled rules are
-shrinking. Rules that are not shrinking are allowed, but each may
-fire at most 32 times per expression. The engine also stops after
+shrinking. Rules that are not shrinking are allowed, but each may fire at most
+32 times per expression. The engine also stops after
 `il_rewrite.maxIterations` rounds and 10,000 rewrites per expression, so it
 halts for any rule set. A rule that swaps `?x + ?y => ?y + ?x` is a test case
 for this.
@@ -237,46 +241,45 @@ processors use (the result is 0 or the sign fill, or the amount is taken
 modulo the width), so a rule must hold whatever the architecture does:
 `?x << 8 => 0 @ 8` is rejected.
 
-* **Operand widths.** The operand of `sx`/`zx`/`low`/`bool_to_int`, the
-  operands of a nested comparison, shift amounts, addresses and call
-  arguments do not get their width from their parent, so the checker tries
-  them at other widths too (8, 16, 32, 64 and 128 bits for extension operands
-  and comparisons, the root width and 8 bits for shift amounts). For example
-  `sx(?x) => zx(?x)` is rejected at 16 bits with `?x` an 8-bit `0x80`.
-* **Soundness guard.** When a rule is about to fire with a width combination
-  that was not checked (a 128-bit expression, an operand width not tried),
-  that exact combination is checked first, and the rule is blocked there if
-  it fails. Blocked uses are listed by Show Active Rules and in the Find
-  reports. An expression or operand of unknown width is never rewritten.
+* The operand of `sx`/`zx`/`low`/`bool_to_int`, the operands of a nested
+  comparison, shift amounts, addresses and call arguments do not get their
+  width from their parent, so the checker tries them at other widths too
+  (8, 16, 32, 64 and 128 bits for extension operands and comparisons, the root
+  width and 8 bits for shift amounts). For example `sx(?x) => zx(?x)` is
+  rejected at 16 bits with `?x` an 8-bit `0x80`.
+* When a rule is about to fire with a width combination that was not checked
+  (a 128-bit expression, an operand width not tried), the soundness guard
+  checks that exact combination first and blocks the rule there if it fails.
+  Blocked uses are listed by Show Active Rules and in the Find reports. An
+  expression or operand of unknown width is never rewritten.
 * The inputs are drawn from a deterministic generator seeded with the rule
   text. They mix uniform values, corner cases (0, 1, all ones, the sign bit and
   so on), values related to earlier draws (equal, complement, negation,
   successor), small shift amounts and, for constant wildcards, powers of two.
   A `where` condition of the form `?a == expr` (or `?a + ?b == W` and
   similar) is solved for one wildcard instead of waiting for a lucky draw.
-* **The rule's own constants.** Random 32- or 64-bit values almost never hit
-  `?x == 0xdeadbeef`, so every input is also tried at values derived from the
-  literals of the rule (each constant `c`, `c + 1`, `c - 1`, `~c`, `-c`, and
-  `c ^ k`, `c + k`, `c - k` for two constants), and every comparison in the
-  rule is solved for one input so that its operands are equal or one apart:
-  through `+`, `-`, `^`, `~`, negation, multiplication by a constant (with the
-  modular inverse of its odd part), squares (`?x * ?x`, with a square root
-  modulo 2^W), masks (`&`, `|`), shifts and rotations by a known amount,
-  signed and unsigned division and remainder (on either side) and the
-  extensions. When that cannot hit the target exactly, for example because
-  the input occurs more than once as in `?x * (?x + 1)`, the input is
-  searched for one bit at a time from the lowest bit; for `+ - * & | ^ ~` and
-  negation that search finds a solution whenever one exists. So
-  `(?x ^ 0x5a5a5a5a) == 0x12345678 => 0 @ 32`,
-  `(?x + 0x1000) u< 0x10 => 0 @ 32`,
-  `?x * 0x12345 == 0x9876543 => 0 @ 32`, `(?x * ?x) == 0x10000 => 0 @ 32` and
-  `?x s% 0x100 == -5 => 0 @ 32` are rejected with a counterexample.
-* **Widths a rule cannot match.** A sized wildcard or operand in a same-width
-  position fixes the width of the whole pattern: `?x::32 & 0xffffffff => ?x`
-  and `zx.q(?x::32) & 0xffffffff => zx.q(?x)` can only match 32- and 64-bit
+* Random 32- or 64-bit values almost never hit `?x == 0xdeadbeef`, so every
+  input is also tried at values derived from the literals of the rule (each
+  constant `c`, `c + 1`, `c - 1`, `~c`, `-c`, and `c ^ k`, `c + k`, `c - k`
+  for two constants), and every comparison in the rule is solved for one input
+  so that its operands are equal or one apart: through `+`, `-`, `^`, `~`,
+  negation, multiplication by a constant (with the modular inverse of its odd
+  part), squares (`?x * ?x`, with a square root modulo 2^W), masks (`&`, `|`),
+  shifts and rotations by a known amount, signed and unsigned division and
+  remainder (on either side) and the extensions. When that cannot hit the
+  target exactly, for example because the input occurs more than once as in
+  `?x * (?x + 1)`, the input is searched for one bit at a time from the lowest
+  bit; for `+ - * & | ^ ~` and negation that search finds a solution whenever
+  one exists. So `(?x ^ 0x5a5a5a5a) == 0x12345678 => 0 @ 32`,
+  `(?x + 0x1000) u< 0x10 => 0 @ 32`, `?x * 0x12345 == 0x9876543 => 0 @ 32`,
+  `(?x * ?x) == 0x10000 => 0 @ 32` and `?x s% 0x100 == -5 => 0 @ 32` are
+  rejected with a counterexample.
+* A sized wildcard or operand in a same-width position fixes the width of the
+  whole pattern: `?x::32 & 0xffffffff => ?x` and
+  `zx.q(?x::32) & 0xffffffff => zx.q(?x)` can only match 32- and 64-bit
   expressions. At the other widths they are reported as "does not apply"
   (nothing to check), not as failures, so no `@` restriction is needed.
-* Undefined behaviour must match on both sides. For example `?x u/ ?x => 1` is
+* Undefined behavior must match on both sides. For example `?x u/ ?x => 1` is
   rejected because it hides a division by zero.
 * Loads, calls and opaque nodes are treated as uninterpreted functions, shared
   by both sides of a sample. For example `[?a] ^ [?a] => 0` passes and
@@ -292,21 +295,21 @@ modulo the width), so a rule must hold whatever the architecture does:
   negation (whose low bits depend only on the low bits of their inputs) that
   covers every 4-bit input, so it is a proof at 4 bits; any failure it finds
   is a real counterexample at the checked width. Beyond that, a pass is
-  strong evidence, not a proof, unless z3 proves it (see below).
-* **Optional SMT proofs.** If the Python that Binary Ninja uses can import
-  z3 (`pip install z3-solver` into that Python), every width combination that
-  sampling passed and did not check exhaustively is also handed to z3, as
-  bit vectors with the same semantics (both shift conventions, matching
-  undefined behaviour, loads, calls and opaque nodes as uninterpreted
-  functions). If z3 proves it, the result says "proved with an SMT solver".
-  If z3 finds a counterexample, both sides are evaluated there, and the rule
-  is rejected only if they really differ, with the counterexample marked as
-  found by the SMT solver; `((?x u/ 3) * ?x) == 0x5555 => 0 @ 32` is caught
-  this way. For rules with loads, calls, phis or opaque values the model's
-  values cannot be replayed like that, so their counterexamples are ignored. A query that times out (1 second
-  per width combination and shift convention, 8 seconds in all per rule and
-  session) leaves the sampled verdict. `il_rewrite.smtProof` turns this off;
-  without z3 it has no effect.
+  strong evidence; z3 can turn it into a proof (see below).
+* If the Python that Binary Ninja uses can import z3 (`pip install z3-solver`
+  into that Python), every width combination that sampling passed and did not
+  check exhaustively is also handed to z3, as bit vectors with the same
+  semantics (both shift conventions, matching undefined behavior, loads, calls
+  and opaque nodes as uninterpreted functions). If z3 proves it, the result
+  says "proved with an SMT solver". If z3 finds a counterexample, both sides
+  are evaluated there, and the rule is rejected only if they really differ,
+  with the counterexample marked as found by the SMT solver;
+  `((?x u/ 3) * ?x) == 0x5555 => 0 @ 32` is caught this way. For rules with
+  loads, calls, phis or opaque values the model's values cannot be replayed
+  like that, so their counterexamples are ignored. A query that times out
+  (1 second per width combination and shift convention, 8 seconds in all per
+  rule and session) leaves the sampled verdict. `il_rewrite.smtProof` turns
+  this off; without z3 it has no effect.
 * A failing rule is reported with a counterexample, including the operand
   widths that broke it.
 
@@ -360,7 +363,7 @@ always checked unless you turn verification off in your user settings. A
 database can set `il_rewrite.verifySamples` to at most 2000, so that it cannot
 raise the cost of checking the rules it carries; a higher value stored there
 is lowered to 2000 with a warning. The workflow activity reads the settings
-for the view being analysed.
+for the view being analyzed.
 
 Earlier releases named these keys `ilRewrite.*` (for example
 `ilRewrite.userRules`). Each setting lists its old key as an alias, Binary
@@ -372,40 +375,40 @@ hand.
 
 * MLIL operations outside the supported set become opaque leaves. Examples are
   floating point, intrinsics, `undefined` and address-of. A wildcard can match
-  such a leaf, and its operands are analysed separately. `undefined` and
+  such a leaf, and its operands are analyzed separately. `undefined` and
   similar operations never compare equal to each other. Variable fields
-  (`rax.eax`) are modelled only on little-endian architectures and for typed
+  (`rax.eax`) are modeled only on little-endian architectures and for typed
   variables; double-precision operations, carries and splits only when their
   sizes are consistent. Otherwise they are opaque too.
-* HLIL is analysed for reports only; the rewrite activity works on MLIL (and
+* HLIL is analyzed for reports only; the rewrite activity works on MLIL (and
   so changes the HLIL generated from it).
 * In HLIL, a call or assignment nested inside an expression never compares
   equal to another one, so `rand() - rand()` is not reported as 0. Its
-  operands are analysed on their own, and a call that is a whole expression
+  operands are analyzed on their own, and a call that is a whole expression
   is still matched by call rules. (In MLIL, calls and assignments are always
   statements.)
 * Expressions deeper than 128 levels, or larger than 4096 nodes, are split.
-  The part below the cut is analysed on its own, so a pattern that spans the
+  The part below the cut is analyzed on its own, so a pattern that spans the
   cut is not found.
 * Two distinct variables with the same display name are kept apart (`x`,
   `x~2`), also inside opaque leaves. Two reads of the same variable inside
   one expression are treated as equal. So are two loads from the same
   address, unless `il_rewrite.volatileLoads` is on (in HLIL, struct field,
   pointer field and array reads count as loads).
-* The rewrite log of **Show IL Rewrites Applied to Current Function** is kept
-  in memory for the session; after a restart it fills again as functions are
-  analysed. It keeps the first 2,000 rewrites of a function (the report and
-  a log warning give the real number) and the record of at most 20,000
+* The rewrite log of Show IL Rewrites Applied to Current Function is kept in
+  memory for the session; after a restart it fills again as functions are
+  analyzed. It keeps the first 2,000 rewrites of a function (the report and a
+  log warning give the real number) and the record of at most 20,000
   functions; past that the oldest record is dropped, with a log warning, and
   the report for that function says so.
 * The Find commands stop at 5,000 findings in one function, and a run stops
-  once a function brings its total to 50,000 findings or more (functions
-  after it are not analysed); an HLIL analysis stops after 500,000 IL nodes
-  of one function. A run that stops at a limit reports its counts as "at least",
-  names the limit and the functions it cut short, and logs a warning;
-  Export Last Findings repeats that note (the exported file itself has the
-  same format). A report table lists at most 2,000 rows and says how many
-  more were not shown.
+  once a function brings its total to 50,000 findings or more (functions after
+  it are not analyzed); an HLIL analysis stops after 500,000 IL nodes of one
+  function. A run that stops at a limit reports its counts as "at least",
+  names the limit and the functions it cut short, and logs a warning; Export
+  Last Findings repeats that note (the exported file itself has the same
+  format). A report table lists at most 2,000 rows and says how many more were
+  not shown.
 * A rule may list at most 16 widths after `@`.
 * Verifying the user and file rules of one load is bounded by a work budget
   of check steps (draws of inputs and evaluations of both sides). It is
@@ -413,9 +416,8 @@ hand.
   rounded up (400,000,000 at 100000). At the default 2000 samples that is
   about three times what all bundled rules would need as user rules. Rules
   it cannot reach are listed as "not verified" and not used.
-* The equivalence checker samples values; it is exhaustive only for small
-  input spaces (see above); without z3, any other pass is evidence, not a proof.
-  With z3, hard nonlinear checks can time out and stay sampled, for
+* Without z3, only an exhaustive check proves a rule (see Equivalence
+  checking). With z3, hard nonlinear checks can time out and stay sampled, for
   example `(?x & ?y) * (?x | ?y) + (?x & ~?y) * (~?x & ?y) => ?x * ?y` at 32
   and 64 bits.
 * The automated tests run against a fake `binaryninja` module that models the
