@@ -22,12 +22,12 @@ prove rules with an SMT solver (see "Equivalence checking").
 
 1. `Plugins > IL Rewrite Rules > Find Simplifications in Current Function`
    shows what the active rules would simplify. Nothing in the IL changes.
-2. Rewrite IL of Current Function turns the rewrite activity on for that
+2. `Rewrite IL of Current Function` turns the rewrite activity on for that
    function and reanalyzes it; its MLIL and HLIL then show the simplified
-   expressions. Show IL Rewrites Applied to Current Function lists what was
-   replaced, and Restore Original IL of Current Function undoes it.
+   expressions. `Show IL Rewrites Applied to Current Function` lists what
+   was replaced, and `Restore Original IL of Current Function` undoes it.
 3. Add your own rules in Settings (`il_rewrite.userRules`) or in a rules file
-   (`il_rewrite.rulesFile`), then run Reanalyze with Current Rules.
+   (`il_rewrite.rulesFile`), then run `Reanalyze with Current Rules`.
 
 ## Commands
 
@@ -73,9 +73,9 @@ The plugin adds a workflow activity named `analysis.plugins.ilRewriteRules`
 right after `core.function.generateMediumLevelIL`. It is added to
 `core.function.metaAnalysis` and, if present, `core.function.objectiveC`. The
 activity is disabled by default. Binary Ninja creates a control setting named
-after the activity. Enable it for one function with Rewrite IL of Current
-Function (or the function's *Function Analysis* menu), or for a whole binary
-in Settings.
+after the activity. Enable it for one function with the
+`Rewrite IL of Current Function` command (or the function's
+*Function Analysis* menu), or for a whole binary in Settings.
 
 When it runs, the activity copies the function's MLIL with `translate`. Every
 value expression that the active rules change is emitted in its simplified
