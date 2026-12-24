@@ -352,7 +352,7 @@ def test_no_author_byline_in_the_readme():
     assert readme.endswith("\n\nMIT, see [LICENSE](LICENSE).\n")
 
 
-PERSONAL_PATH_MARKERS = ("c:/users/", "c:\\users\\", "c:/tools", "c:\\tools", "/home/", "/users/", "appdata")
+PERSONAL_PATH_MARKERS = ("c:/users/", "c:\\users\\", "c:/" + "tools", "c:\\" + "tools", "/home/", "/users/", "appdata")
 """Lower-case fragments of machine or home-directory paths that no shipped file may contain."""
 
 
