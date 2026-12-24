@@ -55,13 +55,13 @@ rules are active, lists rejected rules and settings problems, and links every
 address and function name: click one to navigate to it. Comments are written
 in one undoable transaction, and the report says how many were written. A
 later run replaces the old lines, and the addresses are kept in the view
-metadata (`il_rewrite.state`) so that Remove IL Rewrite Comments can find them
-again. Addresses that earlier releases kept under `il_rewrite.annotations` are
-still read, and are moved to `il_rewrite.state` the next time the list is
-saved. A cancelled run writes no comments. If that metadata was written by a
-newer version of the plugin, it is left alone: the Find commands report
-without writing comments, Remove IL Rewrite Comments changes nothing, and the
-log says to update the plugin.
+metadata (`il_rewrite.state`) so that `Remove IL Rewrite Comments` can find
+them again. Addresses that earlier releases kept under
+`il_rewrite.annotations` are still read, and are moved to `il_rewrite.state`
+the next time the list is saved. A cancelled run writes no comments. If that
+metadata was written by a newer version of the plugin, it is left alone: the
+Find commands report without writing comments, `Remove IL Rewrite Comments`
+changes nothing, and the log says to update the plugin.
 
 If the rewrite activity already ran on a function, the Find commands analyze
 the rewritten MLIL, and their report says how many expressions the activity
@@ -90,15 +90,15 @@ gets the size its statement expects, and a constant computed from a pointer
 is emitted as a pointer, so HLIL keeps data references. If any exception
 occurs, the original MLIL is kept and an error is logged.
 
-Every rewrite is recorded for the session (see Show IL Rewrites Applied to
-Current Function), and the log gets one line per function that changed. The
-activity reads the rules when a function is analyzed. It runs on an analysis
-thread, so it waits up to about 5 seconds for user and file rules to be
-verified. If that takes longer, it applies only the rules verified by then
-(and the bundled packs) and logs a warning; Reanalyze with Current Rules, or a
-Find, Show, Verify or Export command, verifies the rest. After a rule change,
-reanalyzing a single function picks up the new rules, but only those verified
-within that wait.
+Every rewrite is recorded for the session (see
+`Show IL Rewrites Applied to Current Function`), and the log gets one line per
+function that changed. The activity reads the rules when a function is
+analyzed. It runs on an analysis thread, so it waits up to about 5 seconds for
+user and file rules to be verified. If that takes longer, it applies only the
+rules verified by then (and the bundled packs) and logs a warning;
+`Reanalyze with Current Rules`, or a Find, Show, Verify or Export command,
+verifies the rest. After a rule change, reanalyzing a single function picks up
+the new rules, but only those verified within that wait.
 
 ### Looking through temporaries
 
@@ -162,10 +162,10 @@ for a variable of that name.
 
 `where` conditions are evaluated at the matched width over the constants the
 pattern bound. They follow C precedence like the rest of the language, so
-write `(?a ^ ?b) == 0`, not `?a ^ ?b == 0` (which is `?a ^ (?b == 0)`; Show
-Active Rules prints the parentheses it actually uses). Constant parts of a
-replacement (`?a + ?b`, `log2(?c)`, `W - 1`) are always evaluated when the
-rule fires, whatever `il_rewrite.foldConstants` says.
+write `(?a ^ ?b) == 0`, not `?a ^ ?b == 0` (which is `?a ^ (?b == 0)`;
+`Show Active Rules` prints the parentheses it actually uses). Constant parts
+of a replacement (`?a + ?b`, `log2(?c)`, `W - 1`) are always evaluated when
+the rule fires, whatever `il_rewrite.foldConstants` says.
 
 The double-precision, carry, bit-test, field and split forms are written with
 the same expansion the plugin uses for the MLIL operations of those names:
@@ -214,7 +214,7 @@ rewrites.
 A rules file is UTF-8 text with one rule per line. Blank lines and lines
 starting with `#` are ignored. Bad lines are reported with their line number
 and skipped. A rule identical to an active one (same name and text, as in a
-file written by Export Rules with the bundled packs) is skipped silently.
+file written by `Export Rules` with the bundled packs) is skipped silently.
 
 ## Termination
 
@@ -250,7 +250,7 @@ modulo the width), so a rule must hold whatever the architecture does:
 * When a rule is about to fire with a width combination that was not checked
   (a 128-bit expression, an operand width not tried), the soundness guard
   checks that exact combination first and blocks the rule there if it fails.
-  Blocked uses are listed by Show Active Rules and in the Find reports. An
+  Blocked uses are listed by `Show Active Rules` and in the Find reports. An
   expression or operand of unknown width is never rewritten.
 * The inputs are drawn from a deterministic generator seeded with the rule
   text. They mix uniform values, corner cases (0, 1, all ones, the sign bit and
@@ -319,7 +319,7 @@ and the soundness guard checks any other use before it happens. Rules that
 fail are not used. Neither are rules that were not verified: the checks of
 one load share a work budget (see Limitations) and stop when the command is
 cancelled or the rewrite activity's wait ends, and every rule they did not
-reach is marked "not verified". Both kinds are listed by Show Active Rules,
+reach is marked "not verified". Both kinds are listed by `Show Active Rules`,
 in the Find reports and in the log. With it off, user and file rules are
 used everywhere without checks; use that only for rules you have proven
 yourself.
@@ -395,7 +395,7 @@ hand.
   one expression are treated as equal. So are two loads from the same
   address, unless `il_rewrite.volatileLoads` is on (in HLIL, struct field,
   pointer field and array reads count as loads).
-* The rewrite log of Show IL Rewrites Applied to Current Function is kept in
+* The rewrite log of `Show IL Rewrites Applied to Current Function` is kept in
   memory for the session; after a restart it fills again as functions are
   analyzed. It keeps the first 2,000 rewrites of a function (the report and a
   log warning give the real number) and the record of at most 20,000
@@ -405,10 +405,10 @@ hand.
   once a function brings its total to 50,000 findings or more (functions after
   it are not analyzed); an HLIL analysis stops after 500,000 IL nodes of one
   function. A run that stops at a limit reports its counts as "at least",
-  names the limit and the functions it cut short, and logs a warning; Export
-  Last Findings repeats that note (the exported file itself has the same
-  format). A report table lists at most 2,000 rows and says how many more were
-  not shown.
+  names the limit and the functions it cut short, and logs a warning;
+  `Export Last Findings` repeats that note (the exported file itself has the
+  same format). A report table lists at most 2,000 rows and says how many more
+  were not shown.
 * A rule may list at most 16 widths after `@`.
 * Verifying the user and file rules of one load is bounded by a work budget
   of check steps (draws of inputs and evaluations of both sides). It is
