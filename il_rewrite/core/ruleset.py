@@ -183,7 +183,7 @@ def parse_rules(text: Any, source: str = "<rules>", strict: bool = False, prefix
     if len(text) > MAX_RULES_TEXT:
         raise ParseError(f"rules text is longer than {MAX_RULES_TEXT} characters")
     prefix = _check_prefix(prefix)
-    if text.startswith("﻿"):
+    if text.startswith("\ufeff"):
         text = text[1:]
     return _parse_lines(enumerate(text.split("\n"), 1), source, strict, prefix)
 

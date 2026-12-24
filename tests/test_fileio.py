@@ -11,7 +11,7 @@ from il_rewrite.fileio import file_signature, read_text_file, write_text_file
 
 def test_read(tmp_path):
     path = tmp_path / "rules.txt"
-    path.write_bytes("﻿a: ?x ^ ?x => 0\n# é\n".encode("utf-8"))
+    path.write_bytes("\ufeffa: ?x ^ ?x => 0\n# é\n".encode("utf-8"))
     assert read_text_file(str(path)) == "a: ?x ^ ?x => 0\n# é\n"
 
 

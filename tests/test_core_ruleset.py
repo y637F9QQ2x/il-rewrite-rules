@@ -13,7 +13,7 @@ from il_rewrite.core.rewriter import parse_rule
 from il_rewrite.core.rule_packs import PACK_NAMES, load_packs, pack_rules
 from il_rewrite.core.ruleset import RuleIssue, build_rule_set, format_rules, parse_rule_list, parse_rules
 
-SAMPLE = """﻿# IL rewrite rules
+SAMPLE = """\ufeff# IL rewrite rules
 xor_self: ?x ^ ?x => 0
 
 ?x - ?x => 0      # unnamed: named after its line
