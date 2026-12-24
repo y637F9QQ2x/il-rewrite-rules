@@ -142,7 +142,7 @@ def test_default_packs_on_text():
 
 
 class TestTwosComplementIncrements:
-    """``-~x`` is ``x + 1`` and ``~-x`` is ``x - 1`` (the finding's requested rules)."""
+    """``-~x`` is ``x + 1`` and ``~-x`` is ``x - 1``."""
 
     def _engine(self):
         return RewriteEngine(ALL_RULES, fold_constants=True)

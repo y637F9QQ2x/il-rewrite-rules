@@ -175,7 +175,7 @@ def test_issue_describe():
     assert RuleIssue("file", 3, "msg").describe() == "file:3: msg"
 
 
-#: The audit's hostile rules: their where clause can never be met, so every draw of every check fails.
+#: Hostile rules: their where clause can never be met, so every draw of every check fails.
 HOSTILE = [f"r{i}: ?a:const + ?y => ?y + ?a where (?a & 1) == 2" for i in range(MAX_RULES)]
 STOPPED = "not verified: verification was stopped before it finished"
 

@@ -495,7 +495,7 @@ def _in_thread(function, *args):
 
 
 class TestBoundedCompile:
-    """Regression for the audit finding: compiling user rules held one global lock, could not be cancelled and
+    """Regression: compiling user rules held one global lock, could not be cancelled and
     could run for hours; the UI thread blocked on the same lock in Reanalyze with Current Rules."""
 
     @staticmethod
@@ -696,7 +696,7 @@ ORDINARY_RULES = [
 class TestVerificationBudget:
     """The work budget bounds a compile without turning away the rules an analyst writes.
 
-    Regression for the review of the bounded compile: the budget was fixed at the core default, sized for
+    Regression: the budget was fixed at the core default, sized for
     2000 samples, so at a higher sample count ordinary user rules came back 'not verified' and were not used.
     """
 

@@ -343,7 +343,7 @@ class TestRuleWidthLimit:
         assert parse_rule_parts(f"r: ?x ^ ?x => 0 @ {repeated}").widths == (8, 16)
 
     def test_the_hostile_width_list_is_rejected_early(self):
-        """The audit's trigger: every width from 9 to 1024 (about 5000 characters) after one rule."""
+        """Hostile input: every width from 9 to 1024 (about 5000 characters) after one rule."""
         every = ", ".join(str(width) for width in range(9, 1025))
         with pytest.raises(ParseError, match="at most 16 widths"):
             parse_rule_parts(f"r: ?a:const + ?y => ?y + ?a where (?a & 1) == 2 @ {every}")

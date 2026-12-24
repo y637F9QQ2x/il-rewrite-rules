@@ -33,7 +33,7 @@ from il_rewrite.core.report import render_test, render_verification
 from il_rewrite.core.rewriter import RewriteEngine
 from il_rewrite.core.ruleset import build_rule_set, make_guard
 
-# The rules of the finding: plainly false, restricted to one width with '@'.
+# Plainly false rules, restricted to one width with '@'.
 FALSE_WIDE_RULES = [
     ("?x == 0xdeadbeef => 0 @ 32", {"?x": 0xDEADBEEF}),
     ("(?x & 0xffff) == 0x1234 => 0 @ 32", None),

@@ -252,7 +252,7 @@ class TestNarrowing:
 
 
 class TestBooleans:
-    """Comparisons are booleans that adapt to their consumer (finding: comparison/boolean width model)."""
+    """Comparisons are booleans that adapt to their consumer (the comparison/boolean width model)."""
 
     def test_or_zero_on_a_comparison_inside_a_byte_operation(self):
         engine = RewriteEngine(load_packs(DEFAULT_PACKS))

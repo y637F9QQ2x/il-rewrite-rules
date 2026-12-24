@@ -126,7 +126,7 @@ class TestSlotsAndSignatures:
 
 
 class TestOperandWidthSoundness:
-    """Regression tests for the critical findings: rules that are only right when operands have the root width."""
+    """Rules that are only right when operands have the root width."""
 
     def test_sign_versus_zero_extension_is_rejected(self):
         results = verify_rule_widths("sx(?x) => zx(?x)", samples=1000)
@@ -277,7 +277,7 @@ class TestGuard:
         assert guard.allows(pack, 0, 128, ()) and guard.verified == 1  # outside the trusted widths: checked
 
     def test_rules_true_only_up_to_64_bits_are_blocked_at_128(self):
-        # The finding's examples: rol(?x, 64) => ?x holds at 8..64 bits (the amount is taken modulo the width)
+        # rol(?x, 64) => ?x holds at 8..64 bits (the amount is taken modulo the width)
         rule = parse_rule("rol64: rol(?x, 64) => ?x")
         assert all(result.equivalent for result in verify_rule_widths(rule, None, 300).values())
         guard = RuleGuard(samples=300)
